@@ -19,14 +19,15 @@ defaults:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
-  CARGO_BUILD_JOBS: "2"
+  # Leave 1 vCPU free on 4-vCPU runners so the Actions runner agent never starves.
+  CARGO_BUILD_JOBS: "3"
   TERN_TEST_VERSION: "1.0.5-wsl"
 
 jobs:
   verify-linux:
     name: Linux clippy & WSL unit tests
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - name: Tune runner and free disk space
         if: runner.environment == 'github-hosted' && runner.os == 'Linux'
@@ -66,15 +67,19 @@ jobs:
       - name: Clippy and WSL unit tests for app/tern
         run: |
           python3 tools/assets/assets.py fetch app/tern/tests/fixtures/update
-          cargo clippy -p tern --lib --no-default-features --features devtools --locked
-          cargo nextest run -p tern --lib --no-default-features --features devtools --locked -E 'test(wsl_share) | test(wsl_gh_command)'
+          cargo clippy -p tern --lib --no-default-features --features devtools --locked \
+            --config 'profile.dev.package.tern.rustflags=[]'
+          cargo nextest run -p tern --lib --no-default-features --features devtools --locked \
+            --config 'profile.dev.package.tern.rustflags=[]' \
+            --config 'profile.dev.package.tern.codegen-units=4' \
+            -E 'test(wsl_share) | test(wsl_gh_command) | test(a_user_service_starts_with_the_users_manager_without_sudo)'
 
   build-windows:
     name: Build Windows x86_64
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 60
     steps:
-      - name: Tune runner, free disk space, and add swap
+      - name: Tune runner, free disk space, and add extra swap
         if: runner.environment == 'github-hosted' && runner.os == 'Linux'
         run: |
           sudo mount -o remount,nodiscard /
@@ -91,10 +96,9 @@ jobs:
             sudo tee /etc/apt/apt.conf.d/99ci-fast > /dev/null
           echo 'force-unsafe-io' | sudo tee /etc/dpkg/dpkg.cfg.d/99ci-fast > /dev/null
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-          sudo fallocate -l 8G /swapfile
-          sudo chmod 600 /swapfile
-          sudo mkswap /swapfile
-          sudo swapon /swapfile
+          if [[ ! -e /swapfile-ci ]]; then
+            sudo fallocate -l 8G /swapfile-ci && sudo chmod 600 /swapfile-ci && sudo mkswap /swapfile-ci && sudo swapon /swapfile-ci || true
+          fi
           free -h && df -h /
 
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -104,16 +108,43 @@ jobs:
       - name: Install Rust and cross-build tools
         run: |
           rustup toolchain install
+          rustup target add x86_64-pc-windows-msvc
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang lld llvm cmake zip unzip
           clang --version
 
-      - name: Package Windows x86_64 build
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2
+        with:
+          tool: cargo-xwin
+          fallback: none
+
+      - name: Clippy and build Windows x86_64 (fast dev profile)
         env:
-          CARGO_PROFILE_CI_LTO: "off"
+          TERN_VERSION: ${{ env.TERN_TEST_VERSION }}
+          TERN_BUILD_COMMIT: ""
         run: |
-          # Unset GITHUB_SHA so the local test build does not auto-update over itself.
-          env -u GITHUB_SHA tools/build/package-tern.sh windows-x86_64 "$TERN_TEST_VERSION" dist
+          llvm_bin=$(llvm-config --bindir)
+          export PATH="$llvm_bin:$PATH"
+          cargo xwin clippy -p tern --bin tern --no-default-features --features tern/devtools --locked \
+            --target x86_64-pc-windows-msvc \
+            --config 'profile.dev.package.tern.rustflags=[]'
+          cargo xwin build -p tern --bin tern -p tern-console --bin tern-console \
+            --no-default-features --features tern/devtools --locked \
+            --target x86_64-pc-windows-msvc \
+            --config 'profile.dev.package.tern.rustflags=[]' \
+            --config 'profile.dev.package.tern.codegen-units=4'
+
+          mkdir -p dist/tern
+          cp target/x86_64-pc-windows-msvc/debug/tern.exe dist/tern/tern.exe
+          cp target/x86_64-pc-windows-msvc/debug/tern-console.exe dist/tern/tern.com
+          cp LICENSE THIRD-PARTY-NOTICES.txt dist/tern/
+
+          # Fetch pinned ConPTY runtime beside tern.exe (same version as package-tern.sh).
+          curl -fsSL --retry 3 -o conpty.nupkg \
+            https://api.nuget.org/v3-flatcontainer/microsoft.windows.console.conpty/1.24.260710001/microsoft.windows.console.conpty.1.24.260710001.nupkg
+          echo "175640566a3b59c4b132070ee96c2c77e5ab7edd2e92732a5eb3610bbf63d90e  conpty.nupkg" | sha256sum -c -
+          unzip -q -j conpty.nupkg runtimes/win-x64/native/conpty.dll build/native/runtimes/x64/OpenConsole.exe -d dist/tern/
+          (cd dist && zip -qr -X "Tern-$TERN_TEST_VERSION-windows-x86_64.zip" tern)
           ls -lh dist/
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -122,18 +153,12 @@ jobs:
           path: dist/Tern-*-windows-x86_64.zip
           retention-days: 7
 
-      - name: Clippy Windows x86_64 (app/tern)
-        run: |
-          rm -rf target/x86_64-pc-windows-msvc/ci
-          PATH="$PWD/target/cross/clang:$PWD/target/cross/cargo-xwin-0.23.1:$(llvm-config --bindir):$PATH" \
-            cargo xwin clippy -p tern --bin tern --no-default-features --features tern/devtools --locked --target x86_64-pc-windows-msvc
-
   build-linux:
     name: Build Linux x86_64 (Ubuntu 26.04)
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 60
     steps:
-      - name: Tune runner, free disk space, and add swap
+      - name: Tune runner, free disk space, and add extra swap
         if: runner.environment == 'github-hosted' && runner.os == 'Linux'
         run: |
           sudo mount -o remount,nodiscard /
@@ -150,10 +175,9 @@ jobs:
             sudo tee /etc/apt/apt.conf.d/99ci-fast > /dev/null
           echo 'force-unsafe-io' | sudo tee /etc/dpkg/dpkg.cfg.d/99ci-fast > /dev/null
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-          sudo fallocate -l 8G /swapfile
-          sudo chmod 600 /swapfile
-          sudo mkswap /swapfile
-          sudo swapon /swapfile
+          if [[ ! -e /swapfile-ci ]]; then
+            sudo fallocate -l 8G /swapfile-ci && sudo chmod 600 /swapfile-ci && sudo mkswap /swapfile-ci && sudo swapon /swapfile-ci || true
+          fi
           free -h && df -h /
 
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -167,15 +191,17 @@ jobs:
           sudo apt-get install -y --no-install-recommends mold cmake
           echo 'COMPILER_PATH=/usr/libexec/mold' >> "$GITHUB_ENV"
 
-      - name: Build and package Linux x86_64 binary
+      - name: Build and package Linux x86_64 binary (fast dev profile)
         env:
-          CARGO_PROFILE_CI_LTO: "off"
           TERN_VERSION: ${{ env.TERN_TEST_VERSION }}
           TERN_BUILD_COMMIT: ""
         run: |
-          cargo build -p tern --bin tern --no-default-features --features tern/luau-jit,tern/devtools --profile ci --locked
+          cargo build -p tern --bin tern \
+            --no-default-features --features tern/devtools --locked \
+            --config 'profile.dev.package.tern.rustflags=[]' \
+            --config 'profile.dev.package.tern.codegen-units=4'
           mkdir -p dist/tern
-          objcopy --strip-all target/ci/tern dist/tern/tern
+          objcopy --strip-all target/debug/tern dist/tern/tern
           cp LICENSE THIRD-PARTY-NOTICES.txt dist/tern/
           tar -C dist -czf "dist/Tern-$TERN_TEST_VERSION-linux-x86_64.tar.gz" tern
           ls -lh dist/
