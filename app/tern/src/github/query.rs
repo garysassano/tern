@@ -7,7 +7,8 @@
 //! owner/name`; changes through `gh pr …`, `gh issue …` and `gh run …`.
 //! `gh` runs in the user's own environment ([`stencil_login::env`]), from
 //! the temporary folder (so no checkout's branches are touched), never
-//! prompting.
+//! prompting. On Windows, when `gh` is not installed natively, it falls back
+//! to `gh` inside the default WSL distribution's login shell.
 //!
 //! Headless sessions read the same answers from fixture files instead
 //! ([`Source::Fixtures`]): `<dir>/<owner>/<name>/<file>`, each file what
@@ -585,7 +586,54 @@ impl Source {
 	}
 }
 
+/// Sentinel printed on stderr by [`wsl_gh_command`] when `gh` is not installed
+/// in the target WSL distribution.
+#[cfg(any(all(desktop, windows), test))]
+const WSL_GH_MISSING: &str = "tern: gh not found";
+
+/// Shell snippet run inside WSL by [`wsl_gh_command`].
+///
+/// Runs under `/bin/sh -lc` so `/etc/profile` and `~/.profile` populate `PATH`
+/// (mise shims, `~/.local/bin`, Homebrew, Nix) in the user's order, passes
+/// `args` verbatim via `"$@"`, and sets non-interactive `gh` variables inside
+/// WSL without relying on `WSLENV`.
+#[cfg(any(all(desktop, windows), test))]
+const WSL_GH_SCRIPT: &str = "command -v gh >/dev/null 2>&1 || { echo 'tern: gh not found' >&2; \
+                             exit 127; }; exec env GH_PROMPT_DISABLED=1 GH_NO_UPDATE_NOTIFIER=1 \
+                             NO_COLOR=1 gh \"$@\"";
+
+/// Builds a `wsl.exe` command that runs `gh args` inside a WSL distribution's
+/// login shell.
+///
+/// Uses `--exec /bin/sh -lc` instead of `wsl.exe --` so every element of `args`
+/// crosses into WSL verbatim without space-concatenation or shell-quoting bugs.
+#[cfg(any(all(desktop, windows), test))]
+pub(crate) fn wsl_gh_command(
+	wsl: &str,
+	distro: Option<&str>,
+	cwd: &str,
+	args: &[&str],
+) -> std::process::Command {
+	let mut command = std::process::Command::new(wsl);
+	if let Some(distro) = distro {
+		command.args(["-d", distro]);
+	}
+	command.args(["--cd", cwd, "--exec", "/bin/sh", "-lc", WSL_GH_SCRIPT, "--"]);
+	command.args(args);
+	command
+}
+
+/// Whether `why` from [`stencil_os::bounded::output`] is the missing-`gh`
+/// sentinel emitted by [`wsl_gh_command`].
+#[cfg(any(all(desktop, windows), test))]
+fn wsl_gh_missing(why: &str) -> bool {
+	why.contains(WSL_GH_MISSING)
+}
+
 /// Runs `gh args` (input on its standard input): its output.
+///
+/// On Windows, falls back to `gh` inside the default WSL distribution when
+/// native `gh` is not installed.
 #[cfg(desktop)]
 fn gh(args: &[&str], input: Option<&[u8]>, limit: usize) -> Result<Vec<u8>, Fail> {
 	use std::time::{Duration, Instant};
@@ -599,19 +647,42 @@ fn gh(args: &[&str], input: Option<&[u8]>, limit: usize) -> Result<Vec<u8>, Fail
 	const TIMEOUT: Duration = Duration::from_mins(2);
 
 	let _span = tracing::debug_span!("gh", args = %args.join(" ")).entered();
-	let mut command = stencil_login::env::command("gh", args).ok_or(Fail::NoGh)?;
-	console::windowless(&mut command)
-		.current_dir(std::env::temp_dir())
-		.env("GH_PROMPT_DISABLED", "1")
-		.env("GH_NO_UPDATE_NOTIFIER", "1")
-		.env("NO_COLOR", "1");
-	bounded::output(command, input, Instant::now() + TIMEOUT, limit).map_err(|e| match e {
-		Bounded::NotFound => Fail::NoGh,
-		Bounded::Failed(why) => {
-			tracing::debug!(%why, "gh failed");
-			Fail::of(why)
+	let deadline = Instant::now() + TIMEOUT;
+	let native = stencil_login::env::command("gh", args)
+		.ok_or(Bounded::NotFound)
+		.and_then(|mut command| {
+			console::windowless(&mut command)
+				.current_dir(std::env::temp_dir())
+				.env("GH_PROMPT_DISABLED", "1")
+				.env("GH_NO_UPDATE_NOTIFIER", "1")
+				.env("NO_COLOR", "1");
+			bounded::output(command, input, deadline, limit)
+		});
+	match native {
+		Ok(out) => Ok(out),
+		#[cfg(windows)]
+		Err(Bounded::NotFound) => match crate::pathlink::default_distro() {
+			Some(distro) => {
+				let mut command = wsl_gh_command("wsl.exe", Some(distro), "/tmp", args);
+				console::windowless(&mut command);
+				bounded::output(command, input, deadline, limit).map_err(|e| match e {
+					Bounded::NotFound => Fail::NoGh,
+					Bounded::Failed(why) if wsl_gh_missing(&why) => Fail::NoGh,
+					Bounded::Failed(why) => {
+						tracing::debug!(%why, "wsl gh failed");
+						Fail::of(why)
+					},
+				})
+			},
+			None => Err(Fail::NoGh),
 		},
-	})
+		#[cfg(not(windows))]
+		Err(Bounded::NotFound) => Err(Fail::NoGh),
+		Err(Bounded::Failed(why)) => {
+			tracing::debug!(%why, "gh failed");
+			Err(Fail::of(why))
+		},
+	}
 }
 
 /// Reads `bytes` as JSON.
@@ -1315,5 +1386,90 @@ mod tests {
 		};
 		assert_eq!(issue(gh, "o/r", 9), Err(missing.clone()));
 		assert_eq!(calls.get(), 1, "asked once");
+	}
+
+	#[test]
+	fn wsl_gh_command_preserves_args_and_flags_missing_gh() {
+		let command = wsl_gh_command("wsl.exe", Some("Ubuntu"), "/tmp", &[
+			"api",
+			"graphql",
+			"-f",
+			"q=a 'b' \"c\"",
+		]);
+		let args: Vec<&str> = command
+			.get_args()
+			.map(|a| a.to_str().expect("utf8"))
+			.collect();
+		assert_eq!(args, [
+			"-d",
+			"Ubuntu",
+			"--cd",
+			"/tmp",
+			"--exec",
+			"/bin/sh",
+			"-lc",
+			WSL_GH_SCRIPT,
+			"--",
+			"api",
+			"graphql",
+			"-f",
+			"q=a 'b' \"c\"",
+		]);
+
+		#[cfg(unix)]
+		{
+			use std::{
+				os::unix::fs::PermissionsExt as _,
+				time::{Duration, Instant},
+			};
+
+			use stencil_os::bounded::{self, Bounded};
+
+			let dir = tempfile::tempdir().expect("temp dir");
+			let bin = dir.path().join("bin");
+			std::fs::create_dir_all(&bin).expect("bin dir");
+			let stub = bin.join("gh");
+			std::fs::write(
+				&stub,
+				"#!/bin/sh\nprintf '%s|%s|%s|%s|%s\n' \"$GH_PROMPT_DISABLED\" \
+				 \"$GH_NO_UPDATE_NOTIFIER\" \"$NO_COLOR\" \"$#\" \"$2\"\ncat\n",
+			)
+			.expect("write stub");
+			std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+
+			// With a stub `gh` on PATH, env vars, stdin, and special-char args
+			// cross intact.
+			let mut ok_cmd = std::process::Command::new("/bin/sh");
+			ok_cmd
+				.env_clear()
+				.env("HOME", dir.path())
+				.env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+				.args(["-lc", WSL_GH_SCRIPT, "--", "api", "a 'b' \"c\""]);
+			let out = bounded::output(
+				ok_cmd,
+				Some(b"body\n"),
+				Instant::now() + Duration::from_secs(10),
+				4096,
+			)
+			.expect("stub gh succeeds");
+			assert_eq!(String::from_utf8_lossy(&out), "1|1|1|2|a 'b' \"c\"\nbody\n");
+
+			// Without `gh` on PATH, the sentinel error maps back to Fail::NoGh.
+			let empty_bin = dir.path().join("empty");
+			std::fs::create_dir_all(&empty_bin).expect("empty dir");
+			let mut missing_cmd = std::process::Command::new("/bin/sh");
+			missing_cmd
+				.env_clear()
+				.env("HOME", dir.path())
+				.env("PATH", &empty_bin)
+				.args(["-lc", WSL_GH_SCRIPT, "--", "--version"]);
+			let err =
+				bounded::output(missing_cmd, None, Instant::now() + Duration::from_secs(10), 4096)
+					.unwrap_err();
+			match err {
+				Bounded::Failed(why) => assert!(wsl_gh_missing(&why), "{why}"),
+				other => panic!("expected Failed with missing-gh sentinel, got {other:?}"),
+			}
+		}
 	}
 }

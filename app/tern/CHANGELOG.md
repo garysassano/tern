@@ -72,6 +72,7 @@ versions (`src/changelog.rs`).
 
 - omp chats in WSL panes came back empty or as a bare shell after an update or restart
 - Panes started inside WSL dropped Windows interop environment variables and Windows system folders from `PATH`, breaking Windows tools and WSL shell integration
+- GitHub blocks and pull request badges now fall back to `gh` in WSL when `gh` is not installed on Windows
 
 #### omp & agent chats
 
