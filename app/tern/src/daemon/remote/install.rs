@@ -2279,7 +2279,7 @@ mod tests {
 		// the unit without forcing 0o600 permissions.
 		let wsl_env = [(String::from("WSL_DISTRO_NAME"), String::from("Ubuntu"))];
 		let wsl_service = system(&[], &wsl_env);
-		let wsl_files = files(&wsl_service, Path::new("/"));
+		let wsl_files = super::files(&wsl_service, Path::new("/"));
 		let wsl_unit = service_file(&wsl_files);
 		assert_eq!(wsl_unit.mode, 0o644, "WSL_DISTRO_NAME is not a credential");
 		let wsl_text = unit(UNIT, &wsl_service, &[]);
