@@ -1,16 +1,17 @@
-//! Installing the built-in agents' npm adapters under Tern's agents
+//! Installing built-in agents' npm adapters under the agents state
 //! directory.
 //!
-//! Each adapter gets `agents/<id>/`: its `node_modules`, and `installed.json`
-//! recording what is there.
+//! Each adapter gets `agents/<id>/`: one isolated install slot (`r-<pid>-<n>/`)
+//! holding its `node_modules`, and `installed.json` recording what is active.
 
 use std::{
 	collections::VecDeque,
 	ffi::OsStr,
 	fs::{self, File},
 	io,
-	path::Path,
+	path::{Component, Path, PathBuf},
 	process::{Command, ExitStatus, Stdio},
+	sync::atomic::{AtomicU64, Ordering},
 };
 
 use serde::{Deserialize, Serialize};
@@ -83,10 +84,12 @@ const NPM: &str = if cfg!(windows) { "npm.cmd" } else { "npm" };
 
 /// Installs `agent`'s npm adapter at its target version.
 ///
-/// Returns at once when `installed.json` already records that version. `path`
-/// is the `PATH` npm and bun are looked up on and run under. Holds
-/// `agents/<id>/.lock` for the whole install, so concurrent installs of one
-/// agent wait for each other.
+/// Returns at once when `installed.json` already records that version and its
+/// entry point exists on disk. `path` is the `PATH` npm and bun are looked up
+/// on and run under. Holds `agents/<id>/.lock` for the whole install, so
+/// concurrent installs of one agent wait for each other, and stages each run
+/// in its own subdirectory so a late rollback from an aborted process cannot
+/// remove another run's `node_modules`.
 ///
 /// # Errors
 ///
@@ -115,14 +118,25 @@ pub fn ensure(
 	{
 		return Ok(previous);
 	}
-	let done = npm(package, version, &dir, path, progress)?;
+	let (slot_name, slot) = fresh_slot(&dir)?;
+	let done = match npm(package, version, &slot, &slot_name, path, progress) {
+		Ok(done) => done,
+		Err(err) => {
+			let _ = fs::remove_dir_all(&slot);
+			return Err(err);
+		},
+	};
 	let json = serde_json::to_vec_pretty(&done).map_err(io::Error::other)?;
-	registry::write_atomic(&dir.join("installed.json"), &json)?;
+	if let Err(err) = registry::write_atomic(&dir.join("installed.json"), &json) {
+		let _ = fs::remove_dir_all(&slot);
+		return Err(err.into());
+	}
+	prune_inactive(&dir, &slot_name);
 	tracing::info!("agent installed");
 	Ok(done)
 }
 
-/// Deletes everything Tern installed for `id`.
+/// Deletes everything installed for `id`.
 pub fn remove(id: &str, dirs: &Dirs) -> io::Result<()> {
 	match fs::remove_dir_all(dirs.agents.join(id)) {
 		Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
@@ -130,23 +144,101 @@ pub fn remove(id: &str, dirs: &Dirs) -> io::Result<()> {
 	}
 }
 
-/// What `installed.json` records for `id`, when it can be read.
+/// What `installed.json` records for `id`, when it can be read and its
+/// recorded entry point still exists under `agents/<id>`.
 pub fn installed(id: &str, dirs: &Dirs) -> Option<Installed> {
-	let path = dirs.agents.join(id).join("installed.json");
+	let dir = dirs.agents.join(id);
+	let path = dir.join("installed.json");
 	let bytes = fs::read(&path).ok()?;
-	serde_json::from_slice(&bytes)
+	let record: Installed = serde_json::from_slice(&bytes)
 		.inspect_err(
 			|e| tracing::warn!(path = %path.display(), error = %e, "malformed installed.json"),
 		)
-		.ok()
+		.ok()?;
+	let bin = record.bin.as_deref()?;
+	if !is_contained_relative(Path::new(bin)) {
+		tracing::warn!(path = %path.display(), bin, "invalid adapter bin path");
+		return None;
+	}
+	let script = dir.join(bin);
+	if !script.is_file() {
+		tracing::warn!(path = %script.display(), "installed adapter binary is missing");
+		return None;
+	}
+	Some(record)
 }
 
-/// Installs `package@version` into `dir` with npm (when node is there too),
-/// else bun.
+/// Whether `path` is a non-empty relative path with no parent (`..`) or root
+/// components, so joining it under `agents/<id>` stays inside that directory.
+fn is_contained_relative(path: &Path) -> bool {
+	!path.as_os_str().is_empty()
+		&& path
+			.components()
+			.all(|component| matches!(component, Component::Normal(_) | Component::CurDir))
+}
+
+/// Creates a fresh empty per-install slot `r-<pid>-<seq>` under `dir` seeded
+/// with an empty `package.json` so neither npm nor bun walks up to a parent
+/// directory.
+fn fresh_slot(dir: &Path) -> io::Result<(String, PathBuf)> {
+	static NEXT: AtomicU64 = AtomicU64::new(0);
+	let pid = std::process::id();
+	loop {
+		let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+		let name = format!("r-{pid}-{seq}");
+		let path = dir.join(&name);
+		match fs::create_dir(&path) {
+			Ok(()) => {
+				if let Err(err) = fs::write(path.join("package.json"), "{}\n") {
+					let _ = fs::remove_dir_all(&path);
+					return Err(err);
+				}
+				return Ok((name, path));
+			},
+			Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {},
+			Err(err) => return Err(err),
+		}
+	}
+}
+
+/// Best-effort removal of inactive install slots and legacy top-level package
+/// files under `dir`, keeping `.lock`, `installed.json`, and `keep`.
+fn prune_inactive(dir: &Path, keep: &str) {
+	let Ok(entries) = fs::read_dir(dir) else {
+		return;
+	};
+	for entry in entries.flatten() {
+		let name = entry.file_name();
+		let Some(name) = name.to_str() else {
+			continue;
+		};
+		if name == keep {
+			continue;
+		}
+		let stale_slot = name.starts_with("r-");
+		let legacy = matches!(
+			name,
+			"node_modules" | "package.json" | "package-lock.json" | "bun.lock" | "bun.lockb"
+		);
+		if !stale_slot && !legacy {
+			continue;
+		}
+		let path = entry.path();
+		let _ = if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+			fs::remove_dir_all(&path)
+		} else {
+			fs::remove_file(&path)
+		};
+	}
+}
+
+/// Installs `package@version` into isolated `slot` (`slot_name` under
+/// `agents/<id>`) with npm (when node is there too), else bun.
 fn npm(
 	package: &str,
 	version: &str,
-	dir: &Path,
+	slot: &Path,
+	slot_name: &str,
 	path: &OsStr,
 	progress: &mut dyn FnMut(Progress),
 ) -> Result<Installed, InstallError> {
@@ -154,7 +246,7 @@ fn npm(
 	let npm = which(NPM, path, None).filter(|_| which("node", path, None).is_some());
 	let (mut command, runner) = if let Some(npm) = npm {
 		let mut command = Command::new(npm);
-		command.args(["install", "--prefix"]).arg(dir).args([
+		command.args(["install", "--prefix"]).arg(slot).args([
 			"--save-exact",
 			"--no-audit",
 			"--no-fund",
@@ -166,28 +258,31 @@ fn npm(
 		let mut command = Command::new(bun);
 		command
 			.args(["add", "--cwd"])
-			.arg(dir)
+			.arg(slot)
 			.args(["--exact", &spec]);
 		(command, "bun")
 	} else {
 		return Err(InstallError::NoRunner { package: package.to_owned() });
 	};
 	progress(Progress::Step(stencil_i18n::tr!("install.progress", package = spec.as_str())));
-	command.env("PATH", path).current_dir(dir);
+	command.env("PATH", path).current_dir(slot);
 	let (status, output) = run(command, progress)?;
 	if !status.success() {
 		return Err(InstallError::Npm { status, output });
 	}
-	let bin = bin_of(&dir.join("node_modules").join(package), package).ok_or_else(|| {
-		io::Error::new(
-			io::ErrorKind::InvalidData,
-			stencil_i18n::tr!("error.missing_bin", package = package),
-		)
-	})?;
+	let package_dir = slot.join("node_modules").join(package);
+	let bin = bin_of(&package_dir, package)
+		.filter(|bin| is_contained_relative(Path::new(bin)) && package_dir.join(bin).is_file())
+		.ok_or_else(|| {
+			io::Error::new(
+				io::ErrorKind::InvalidData,
+				stencil_i18n::tr!("error.missing_bin", package = package),
+			)
+		})?;
 	Ok(Installed {
 		version: version.to_owned(),
 		runner:  Some(runner.to_owned()),
-		bin:     Some(format!("node_modules/{package}/{bin}")),
+		bin:     Some(format!("{slot_name}/node_modules/{package}/{bin}")),
 	})
 }
 
@@ -220,7 +315,9 @@ fn run(
 		.stderr(Stdio::piped());
 	let mut child = {
 		let _guard = stencil_os::io(Qos::User).enter();
-		tokio::process::Command::from(command).spawn()?
+		tokio::process::Command::from(command)
+			.kill_on_drop(true)
+			.spawn()?
 	};
 	let (tx, rx) = flume::unbounded();
 	if let Some(stdout) = child.stdout.take() {
@@ -285,5 +382,157 @@ mod tests {
 		assert_eq!(bin_of(multi.path(), name).as_deref(), Some("bin/agent.js"));
 		let neither = package(r#"{"a":"a.js","b":"b.js"}"#);
 		assert_eq!(bin_of(neither.path(), name), None);
+	}
+
+	fn npm_agent(version: &str) -> Agent {
+		Agent {
+			id:        "codex".to_owned(),
+			name:      "Codex".to_owned(),
+			cli:       Some("codex".to_owned()),
+			cli_path:  None,
+			launch:    Launch::Npm {
+				package: "@scope/agent-acp".to_owned(),
+				version: version.to_owned(),
+				cli_env: "AGENT_PATH",
+			},
+			source:    crate::catalog::Source::BuiltIn,
+			version:   Some(version.to_owned()),
+			icon:      crate::catalog::AgentIcon::None,
+			installed: None,
+			available: true,
+			typed:     true,
+		}
+	}
+
+	#[test]
+	fn installed_requires_the_recorded_binary_to_exist_inside_the_agent_dir() {
+		let root = tempfile::tempdir().unwrap();
+		let dirs = Dirs { agents: root.path().join("agents"), cache: root.path().join("cache") };
+		let agent_dir = dirs.agents.join("codex");
+		fs::create_dir_all(&agent_dir).unwrap();
+
+		let record = Installed {
+			version: "2.13.0".to_owned(),
+			runner:  Some("node".to_owned()),
+			bin:     Some("node_modules/@scope/agent-acp/dist/index.js".to_owned()),
+		};
+		fs::write(agent_dir.join("installed.json"), serde_json::to_vec(&record).unwrap()).unwrap();
+
+		// Missing node_modules/bin must not count as installed.
+		assert_eq!(installed("codex", &dirs), None);
+
+		// Creating the recorded entry point makes it valid.
+		let script = agent_dir.join("node_modules/@scope/agent-acp/dist/index.js");
+		fs::create_dir_all(script.parent().unwrap()).unwrap();
+		fs::write(&script, "// entry\n").unwrap();
+		assert_eq!(installed("codex", &dirs), Some(record));
+
+		// Removing the tree again invalidates the cached installed.json.
+		fs::remove_dir_all(agent_dir.join("node_modules")).unwrap();
+		assert_eq!(installed("codex", &dirs), None);
+
+		// Escaping paths or missing bin fields are rejected too.
+		let outside = dirs.agents.join("escape.js");
+		fs::write(&outside, "// outside\n").unwrap();
+		let escaping = Installed {
+			version: "2.13.0".to_owned(),
+			runner:  Some("node".to_owned()),
+			bin:     Some("../escape.js".to_owned()),
+		};
+		fs::write(agent_dir.join("installed.json"), serde_json::to_vec(&escaping).unwrap()).unwrap();
+		assert_eq!(installed("codex", &dirs), None);
+
+		let without_bin = Installed { version: "2.13.0".to_owned(), runner: None, bin: None };
+		fs::write(agent_dir.join("installed.json"), serde_json::to_vec(&without_bin).unwrap())
+			.unwrap();
+		assert_eq!(installed("codex", &dirs), None);
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn ensure_uses_isolated_slots_reinstalls_when_bin_disappears_and_preserves_old_install_on_failure()
+	 {
+		use std::os::unix::fs::PermissionsExt as _;
+
+		let root = tempfile::tempdir().unwrap();
+		let dirs = Dirs { agents: root.path().join("agents"), cache: root.path().join("cache") };
+		let bin_dir = root.path().join("bin");
+		fs::create_dir_all(&bin_dir).unwrap();
+
+		// Fake `node` and `npm` scripts on PATH. Fake `npm` installs into
+		// `--prefix` and fails on version `9.9.9` to exercise failed upgrades.
+		let write_exec = |name: &str, body: &str| {
+			let path = bin_dir.join(name);
+			fs::write(&path, body).unwrap();
+			fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+		};
+		write_exec("node", "#!/bin/sh\nexit 0\n");
+		write_exec(
+			"npm",
+			concat!(
+				"#!/bin/sh\n",
+				"set -eu\n",
+				"prefix=\"\"\n",
+				"spec=\"\"\n",
+				"while [ $# -gt 0 ]; do\n",
+				"  case \"$1\" in\n",
+				"    --prefix) prefix=\"$2\"; shift 2 ;;\n",
+				"    *) spec=\"$1\"; shift ;;\n",
+				"  esac\n",
+				"done\n",
+				"case \"$spec\" in\n",
+				"  *@9.9.9) echo \"registry failure\" >&2; exit 1 ;;\n",
+				"esac\n",
+				"pkg=\"$prefix/node_modules/@scope/agent-acp\"\n",
+				"mkdir -p \"$pkg/dist\"\n",
+				"printf '{\"name\":\"@scope/agent-acp\",\"bin\":\"./dist/index.js\"}' > \
+				 \"$pkg/package.json\"\n",
+				"printf '// ok\\n' > \"$pkg/dist/index.js\"\n",
+			),
+		);
+
+		// Pre-populate legacy top-level files and a stale sibling slot.
+		let agent_dir = dirs.agents.join("codex");
+		fs::create_dir_all(agent_dir.join("node_modules/stale")).unwrap();
+		fs::write(agent_dir.join("package.json"), "{}\n").unwrap();
+		fs::create_dir_all(agent_dir.join("r-999999-0/node_modules")).unwrap();
+
+		let path =
+			std::env::join_paths([bin_dir.as_path(), Path::new("/usr/bin"), Path::new("/bin")])
+				.unwrap();
+		let first = ensure(&npm_agent("1.0.0"), &dirs, &path, &mut |_| {}).unwrap();
+		let first_bin = first.bin.as_deref().unwrap();
+		let first_slot = first_bin.split('/').next().unwrap();
+		assert!(first_slot.starts_with("r-"), "expected isolated slot, got {first_bin}");
+		assert!(agent_dir.join(first_bin).is_file());
+		assert!(agent_dir.join(first_slot).join("package.json").is_file());
+		assert!(!agent_dir.join("node_modules").exists());
+		assert!(!agent_dir.join("package.json").exists());
+		assert!(!agent_dir.join("r-999999-0").exists());
+
+		// Deleting the slot's node_modules while leaving installed.json intact
+		// triggers a clean reinstall into a new slot on the next ensure().
+		fs::remove_dir_all(agent_dir.join(first_slot).join("node_modules")).unwrap();
+		assert_eq!(installed("codex", &dirs), None);
+
+		let second = ensure(&npm_agent("1.0.0"), &dirs, &path, &mut |_| {}).unwrap();
+		let second_bin = second.bin.as_deref().unwrap();
+		let second_slot = second_bin.split('/').next().unwrap();
+		assert_ne!(second_slot, first_slot);
+		assert!(agent_dir.join(second_bin).is_file());
+		assert!(!agent_dir.join(first_slot).exists());
+
+		// A failed upgrade cleans up its own slot and leaves the working one
+		// intact.
+		let err = ensure(&npm_agent("9.9.9"), &dirs, &path, &mut |_| {}).unwrap_err();
+		assert!(matches!(err, InstallError::Npm { .. }));
+		assert!(agent_dir.join(second_bin).is_file());
+		assert_eq!(installed("codex", &dirs), Some(second));
+		let slots: Vec<_> = fs::read_dir(&agent_dir)
+			.unwrap()
+			.flatten()
+			.filter(|e| e.file_name().to_string_lossy().starts_with("r-"))
+			.collect();
+		assert_eq!(slots.len(), 1);
 	}
 }

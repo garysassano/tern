@@ -2848,3 +2848,28 @@ fn agy_quota_never_runs_the_command_for_old_clients_or_when_acp_can_answer() {
 	}
 	assert!(crate::agy::quota::supports("1.6.1"));
 }
+
+#[test]
+fn restart_reinstalls_when_recorded_adapter_binary_is_missing() {
+	let mut chat = Chat::opening();
+	chat.app.agent.client = None;
+	chat.app.launch.agent.id = "codex".to_owned();
+	chat.app.launch.agent.launch = Via::Npm {
+		package: "@scope/agent-acp".to_owned(),
+		version: "2.13.0".to_owned(),
+		cli_env: "AGENT_PATH",
+	};
+	let agent_dir = chat.app.launch.dirs.agents.join("codex");
+	std::fs::create_dir_all(&agent_dir).unwrap();
+	std::fs::write(
+		agent_dir.join("installed.json"),
+		r#"{"version":"2.13.0","runner":"node","bin":"node_modules/@scope/agent-acp/dist/index.js"}"#,
+	)
+	.unwrap();
+
+	// With node_modules missing, Restart enters the install path instead of
+	// calling spawn() directly into NotInstalled / MODULE_NOT_FOUND.
+	chat.app.restart();
+	assert!(chat.app.agent.install.is_some());
+	assert!(chat.app.agent.setup.is_some());
+}
