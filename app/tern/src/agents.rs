@@ -40,22 +40,27 @@ pub fn acp_command(id: &str) -> String {
 	stencil_i18n::tr!("cli.agents.tern_acp", id = stencil_i18n::Arg::display(&id))
 }
 
-/// A CLI in the WSL login is not a Windows ACP adapter. Run that CLI
-/// through mise in the pane's directory; native ACP stays available where
-/// the CLI and its runner are both present.
+/// What an agent block runs for `agent`, and so whether it is offered at
+/// all: one answer for both, so a row never shows for a command that
+/// wouldn't start. A CLI in the WSL login is not a Windows ACP adapter, so
+/// there (or where the adapter can't run it) the block runs the exact
+/// version mise installed for the global request, with installs off
+/// ([`crate::managed::mise::Catalog::launch`]); native ACP stays where the
+/// CLI and its runner are both present. A request not installed yet starts
+/// nothing: installing is Settings' explicit action.
 pub(crate) fn block_command(
 	agent: &Agent,
 	mise: Option<&crate::managed::mise::Catalog>,
 ) -> Option<String> {
 	if agent.source == catalog::Source::BuiltIn
 		&& let Some(c) = mise
-		&& let Some(v) = c.version(&agent.id)
+		&& c.version(&agent.id).is_some()
 	{
-		if !v.installed {
-			return None;
-		}
 		if c.host.wsl() || !agent.available {
-			return Some(format!("mise x -- {}", agent.id));
+			return c.launch(&agent.id);
+		}
+		if !c.installed(&agent.id) {
+			return None;
 		}
 	}
 	agent.available.then(|| acp_command(&agent.id))

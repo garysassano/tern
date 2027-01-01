@@ -137,13 +137,22 @@ pub(super) fn catalog(app: &Tern) -> Option<&Arc<mise::Catalog>> {
 	seen(app, &OMP).report.as_ref()?.catalog.as_ref()
 }
 
-pub(super) fn omp_available(app: &Tern) -> bool {
-	if let Some(c) = catalog(app)
-		&& c.version("omp").is_some()
-	{
-		return c.installed("omp");
+/// The command omp's entry points (the palette, the new-block strip,
+/// Settings' default) run in this window's shell, and so whether they show
+/// omp: one answer for both. A global mise request decides when there is
+/// one, since its omp need not be on the `PATH` the shell starts with: its
+/// exact installed version with installs off, else nothing; otherwise the
+/// `omp` the agent scan found.
+pub(super) fn omp_command(app: &Tern) -> Option<String> {
+	omp_launch(catalog(app).map(AsRef::as_ref), app.session.agents.omp())
+}
+
+/// [`omp_command`] from its inputs.
+pub(super) fn omp_launch(catalog: Option<&mise::Catalog>, on_path: bool) -> Option<String> {
+	match catalog.filter(|c| c.version("omp").is_some()) {
+		Some(c) => c.launch("omp"),
+		None => on_path.then(|| String::from(crate::settings::DEFAULT_AGENT)),
 	}
-	app.session.agents.omp()
 }
 
 /// Tells the running managers whether to update their tools on their own
@@ -213,9 +222,22 @@ fn apply(app: &mut Tern, tool: &'static Tool, report: Report) {
 	if let Some(kind) = &report.offer {
 		offer(app, tool, kind);
 	}
-	if report.busy.is_none() {
-		if let Some(asked) = side(app, tool).asked.take() {
-			answer(app, tool, &asked, &report);
+	// A mise operation ends on its own report only: an idle snapshot from
+	// a refresh queued before it (opening Settings) must not stand in.
+	let finished = match side(app, tool).asked {
+		Some(Asked::Mise(request)) => report
+			.mise_done
+			.as_ref()
+			.is_some_and(|(done, _)| *done == request),
+		Some(_) => report.busy.is_none(),
+		None => false,
+	};
+	if finished || (report.busy.is_none() && side(app, tool).asked.is_none()) {
+		if let Some(asked) = side(app, tool).asked.take().filter(|_| finished) {
+			match asked {
+				Asked::Mise(request) => answer_mise(app, request, &report),
+				asked => answer(app, tool, &asked, &report),
+			}
 		} else if let (Some(was), Some(now)) =
 			(before.as_ref().and_then(|r| r.installed.as_ref()), report.installed.as_ref())
 			&& was != now
@@ -444,14 +466,16 @@ fn reach(tool: &'static Tool, report: &Report) -> String {
 	}
 }
 
-/// Answers `asked` with where `tool` stands.
-fn answer(app: &mut Tern, tool: &'static Tool, asked: &Asked, report: &Report) {
-	let name = tool.title;
-	let (level, text, sub) = match (asked, report) {
-		(Asked::Mise(request), Report { failed: Some(why), .. }) => {
-			(ToastLevel::Error, format!("mise couldn't update {}", request.id), why.clone())
-		},
-		(Asked::Mise(request), _) => {
+/// Answers mise operation `request` with its own outcome
+/// ([`Report::mise_done`]).
+fn answer_mise(app: &mut Tern, request: mise::Request, report: &Report) {
+	let (level, text, sub) = match &report.mise_done {
+		Some((_, Some(why))) => (
+			ToastLevel::Error,
+			tr!("stage.managed.mise_couldn_t_update", tool = request.id),
+			why.clone(),
+		),
+		_ => {
 			app.session.agents.refresh(&app.session.settings.agents);
 			(
 				ToastLevel::Info,
@@ -462,6 +486,15 @@ fn answer(app: &mut Tern, tool: &'static Tool, asked: &Asked, report: &Report) {
 					.map_or_default(|c| c.status(request.id)),
 			)
 		},
+	};
+	stencil_kit::toast_level(&mut app.ui, level, &text, &sub);
+}
+
+/// Answers `asked` (a Tern install, check or stop) with where `tool` stands.
+fn answer(app: &mut Tern, tool: &'static Tool, asked: &Asked, report: &Report) {
+	let name = tool.title;
+	let (level, text, sub) = match (asked, report) {
+		(Asked::Mise(request), _) => return answer_mise(app, *request, report),
 		(Asked::Stop, Report { failed: Some(why), .. }) => (
 			ToastLevel::Error,
 			tr!("stage.managed.couldn_t_stop_managing", name = AsRef::<str>::as_ref(&name),),
@@ -767,7 +800,11 @@ pub(super) fn describe(app: &Tern, tool: &'static Tool) -> (&'static str, Icon, 
 		if let Some(c) = &report.catalog {
 			return ("", Icon::Info, c.status(tool.name));
 		}
-		return ("", Icon::Info, format!("Tern’s {name} is paused for mise"));
+		return (
+			"",
+			Icon::Info,
+			tr!("stage.managed.mise_paused", name = AsRef::<str>::as_ref(&name)),
+		);
 	}
 	let checked = stencil_time::ago(
 		i64::try_from(crate::account::now().saturating_sub(report.checked)).unwrap_or(i64::MAX),
@@ -937,11 +974,11 @@ pub(super) fn snapshot(app: &Tern) -> ManagedState {
 /// Desktop settings scenarios don't run managers or read real toolchains.
 pub(super) fn sample_mise(app: &mut Tern) {
 	app.session.agents.sample_builtins();
-	let catalog = mise::Catalog::parse(mise::Host::Native, br#"{
+	let catalog = mise::Catalog::read(mise::Host::Native, br#"{
 		"oh-my-pi": [{"version":"19.8.12","requested_version":"19.8.12","installed":true,"source":{"path":"~/.config/mise/config.toml"}}],
 		"claude-code": [{"version":"2.1.358","requested_version":"latest","installed":true}],
 		"codex": [{"version":"0.180.0","requested_version":"latest","installed":true}]
-	}"#).map(Arc::new);
+	}"#, b"[]").map(Arc::new);
 	apply(app, &OMP, Report { mise: true, catalog, ..Report::default() });
 }
 
@@ -970,13 +1007,14 @@ pub fn section(doc: &mut Document, prefs: stencil_kit::prefs::Prefs, tool: &'sta
 		.and_then(|s| s.for_tool(tool));
 	let buttons = if let Some(entry) = owner.filter(|s| s.mise) {
 		let mut hint = entry.request.map_or_else(
-			|| String::from("Install and update this tool in your mise configuration."),
+			|| tr!("stage.managed.mise_manage_in_config").into_owned(),
 			mise::Request::hint,
 		);
 		if entry.installed {
-			hint.push_str(" Tern’s copy is paused. Stop managing removes only that copy.");
+			hint.push(' ');
+			hint.push_str(&tr!("stage.managed.mise_copy_paused"));
 		}
-		actions(doc, prefs, sec, "Managed by mise", &hint)
+		actions(doc, prefs, sec, &tr!("stage.managed.managed_by_mise"), &hint)
 	} else {
 		actions(doc, prefs, sec, &tr!("stage.managed.managed_by_tern"), &format!("{what}{after}"))
 	};

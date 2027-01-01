@@ -2268,12 +2268,14 @@ fn agent_items(app: &Tern) -> Vec<Item> {
 	let catalog = super::managed::catalog(app)
 		.filter(|_| local)
 		.map(AsRef::as_ref);
-	let omp = (if local {
-		super::managed::omp_available(app)
+	let omp = if local {
+		super::managed::omp_command(app)
 	} else {
-		agents.omp()
-	})
-	.then(|| ("omp", "omp", String::new(), String::from(crate::settings::DEFAULT_AGENT)));
+		agents
+			.omp()
+			.then(|| String::from(crate::settings::DEFAULT_AGENT))
+	}
+	.map(|command| ("omp", "omp", String::new(), command));
 	let acp = agents.list().iter().filter_map(|agent| {
 		let command = crate::agents::block_command(agent, catalog)?;
 		let version = if let Some(c) = catalog.filter(|c| c.installed(&agent.id)) {

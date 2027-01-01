@@ -1009,6 +1009,26 @@ fn omp_is_offered_once_by_what_the_login_path_runs() {
 	assert!(root.load().offered && !root.load().managed);
 }
 
+/// A global request as mise lists it (`installed` or not), from the root.
+fn omp_request(installed: bool) -> Arc<mise::Catalog> {
+	let listed = format!(
+		r#"{{"oh-my-pi":[{{"version":"19.8.12","requested_version":"19.8.12","installed":{installed}}}]}}"#
+	);
+	Arc::new(mise::Catalog::read(mise::Host::Wsl, listed.as_bytes(), b"[]").unwrap())
+}
+
+/// Runs `root`'s manager over `jobs` with `catalog` until they run out.
+fn run_jobs(root: &Root, catalog: Option<Arc<mise::Catalog>>, jobs: Vec<Job>) -> Report {
+	let (send, rx) = flume::unbounded();
+	let (tx, events) = flume::unbounded();
+	for job in jobs {
+		send.send(job).unwrap();
+	}
+	drop(send);
+	run(Some(root.clone()), "http://127.0.0.1:9", NOWHERE, (true, catalog), &rx, &tx, &Wake::Noop);
+	events.try_iter().last().unwrap()
+}
+
 #[test]
 fn mise_protects_the_selected_version_from_takeover_and_queued_updates() {
 	let stub = Stub::start();
@@ -1017,34 +1037,42 @@ fn mise_protects_the_selected_version_from_takeover_and_queued_updates() {
 	stub.publish("18.10.0", &build, None);
 	check_once(&root, &stub).unwrap();
 	assert!(root.active());
-	let c = mise::Catalog::parse(
-		mise::Host::Wsl,
-		br#"{
-		"oh-my-pi":[{"version":"19.8.12","requested_version":"19.8.12","installed":true}]
-	}"#,
-	)
-	.unwrap();
-	let (jobs, rx) = flume::unbounded();
-	let (tx, events) = flume::unbounded();
-	jobs.send(Job::Install).unwrap();
-	jobs.send(Job::Check).unwrap();
-	drop(jobs);
-	run(
-		Some(root.clone()),
-		"http://127.0.0.1:9",
-		NOWHERE,
-		(true, Some(Arc::new(c))),
-		&rx,
-		&tx,
-		&Wake::Noop,
-	);
-	let report = events.try_iter().last().unwrap();
+	let report = run_jobs(&root, Some(omp_request(true)), vec![Job::Install, Job::Check]);
 	assert!(report.mise && report.offer.is_none() && report.failed.is_none());
 	assert!(!root.active());
 	assert!(!root.load().due(u64::MAX, true, true));
 	assert_eq!(fs::read(root.current()).unwrap(), build);
 	stop(&root, NOWHERE).unwrap();
 	assert!(!root.current().exists());
+}
+
+#[test]
+fn an_uninstalled_request_keeps_tern_running_its_copy() {
+	let stub = Stub::start();
+	let (_tmp, root) = managed();
+	stub.publish("18.10.0", &build(1, 2048), None);
+	check_once(&root, &stub).unwrap();
+	// The request protects itself from takeovers and queued updates, but
+	// nothing of mise's runs yet: Tern's omp stays the one launched.
+	let report = run_jobs(&root, Some(omp_request(false)), vec![Job::Install, Job::Check]);
+	assert!(report.mise && report.offer.is_none());
+	assert!(root.active());
+	assert!(!root.load().deferred);
+}
+
+#[test]
+fn tern_resumes_its_copy_once_the_installed_request_is_gone() {
+	let stub = Stub::start();
+	let (_tmp, root) = managed();
+	stub.publish("18.10.0", &build(1, 2048), None);
+	check_once(&root, &stub).unwrap();
+	run_jobs(&root, Some(omp_request(true)), Vec::new());
+	assert!(!root.active());
+	// The request removed, or a shell whose login has none: back to Tern's.
+	let report = run_jobs(&root, None, Vec::new());
+	assert!(!report.mise);
+	assert!(root.active());
+	assert!(root.load().due(u64::MAX, true, false));
 }
 
 #[test]

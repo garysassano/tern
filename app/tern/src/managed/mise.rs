@@ -1,6 +1,11 @@
-//! Ask mise about *requests*, not every version left in its download store.
-//! The managers share an offline probe. A request needn't have a resolved
-//! version yet, or a shim on the desktop's PATH.
+//! Ask mise about *global requests*, not every version left in its download
+//! store. The managers share an offline probe. A request needn't have a
+//! resolved version yet, or a shim on the desktop's PATH.
+//!
+//! Every query runs from the filesystem root with `MISE_CEILING_PATHS` set
+//! to it, so a `~/mise.toml` (or any project file) never stands in for the
+//! global config: `mise config ls` and `mise install` then see exactly the
+//! files `mise ls --global` reads.
 
 #[cfg(windows)]
 use std::path::PathBuf;
@@ -13,6 +18,7 @@ use std::{
 };
 
 use serde::Deserialize;
+use stencil_i18n::tr;
 use stencil_os::{bounded, user};
 
 use super::{Origin, Other, Tool};
@@ -29,12 +35,18 @@ fn native() -> Option<Command> {
 		stencil_os::path::executable(&bin).then_some(bin)
 	})?;
 	let mut cmd = Command::new(bin);
-	cmd.current_dir(home);
 	if let Some(env) = env {
 		cmd.env_clear()
 			.envs(env.iter().map(|(key, value)| (key, value)));
 	}
+	let root = root_of(&home);
+	cmd.current_dir(&root).env("MISE_CEILING_PATHS", &root);
 	Some(cmd)
+}
+
+/// The filesystem root `home` is on: no project config can sit above it.
+fn root_of(home: &Path) -> std::path::PathBuf {
+	home.ancestors().last().unwrap_or(home).to_path_buf()
 }
 
 fn var<'a>(env: &'a [(String, String)], name: &str) -> Option<&'a str> {
@@ -172,14 +184,15 @@ impl Host {
 			Self::Wsl => {
 				let script = if probe {
 					crate::profile::wsl_login!(
-						"export MISE_OFFLINE=1 MISE_AUTO_INSTALL=0; exec mise \"$@\""
+						"export MISE_OFFLINE=1 MISE_AUTO_INSTALL=0 MISE_CEILING_PATHS=/; exec mise \
+						 \"$@\""
 					)
 				} else {
-					crate::profile::wsl_login!("exec mise \"$@\"")
+					crate::profile::wsl_login!("export MISE_CEILING_PATHS=/; exec mise \"$@\"")
 				};
 				let mut cmd = Command::new("wsl.exe");
 				cmd.env("WSL_UTF8", "1")
-					.args(["--cd", "~", "--exec", "/bin/sh", "-c", script, "_"]);
+					.args(["--cd", "/", "--exec", "/bin/sh", "-c", script, "_"]);
 				cmd
 			},
 		};
@@ -187,6 +200,10 @@ impl Host {
 		Some(cmd)
 	}
 
+	/// Both queries must answer: with an empty release cache, offline `ls`
+	/// silently omits floating requests, and only the config's *names*
+	/// prove a request absent before Add runs `use --global`, which would
+	/// overwrite it. Without that proof there is no catalog at all.
 	fn read(self) -> Option<Catalog> {
 		let deadline = Instant::now() + Duration::from_secs(8);
 		let query = |args: &[&str]| {
@@ -194,20 +211,9 @@ impl Host {
 			cmd.args(args);
 			bounded::output(cmd, None, deadline, 4 << 20).ok()
 		};
-		let out = query(&["ls", "--global", "--json"])?;
-		let mut catalog = Catalog::parse(self, &out);
-		// With an empty release cache, offline `ls` silently omits
-		// floating requests. Use the config's *names* before offering
-		// `use --global`, which would overwrite an existing request.
-		if catalog.as_ref().is_none_or(|c| {
-			["omp", "claude", "codex"]
-				.iter()
-				.any(|id| c.version(id).is_none())
-		}) && let Some(config) = query(&["config", "ls", "--json"])
-		{
-			Catalog::include_unresolved(&mut catalog, self, &config);
-		}
-		catalog
+		let listed = query(&["ls", "--global", "--json"])?;
+		let config = query(&["config", "ls", "--json"])?;
+		Catalog::read(self, &listed, &config)
 	}
 }
 
@@ -295,39 +301,25 @@ const NAMES: &[(&str, &[&str])] = &[
 pub(crate) struct Catalog {
 	pub(crate) host: Host,
 	tools:           Vec<(&'static str, &'static str, Version)>,
+	/// The global config requests other tools: mise is in use here.
+	configured:      bool,
 }
 
 impl Catalog {
-	pub(crate) fn parse(host: Host, out: &[u8]) -> Option<Self> {
-		let mut records: std::collections::BTreeMap<String, Vec<Version>> =
-			serde_json::from_slice(out).ok()?;
-		if records.is_empty() {
-			return None;
-		}
-		let tools = NAMES
-			.iter()
-			.filter_map(|&(id, names)| {
-				names.iter().find_map(|&name| {
-					let v = records.remove(name)?.into_iter().next()?;
-					Some((id, name, v))
-				})
-			})
-			.collect();
-		Some(Self { host, tools })
-	}
-
-	fn include_unresolved(catalog: &mut Option<Self>, host: Host, config: &[u8]) {
+	/// Both answers of a probe: the global requests, and the config files
+	/// (global ones only, from the root) whose tools fill in what offline
+	/// `ls` left out. Either unreadable, or no config at all: `None`.
+	pub(crate) fn read(host: Host, listed: &[u8], config: &[u8]) -> Option<Self> {
 		#[derive(Deserialize)]
 		struct Config {
 			path:  String,
 			tools: Vec<String>,
 		}
-		let Ok(files) = serde_json::from_slice::<Vec<Config>>(config) else {
-			return;
-		};
+		let files = serde_json::from_slice::<Vec<Config>>(config).ok()?;
+		let mut catalog = Self::parse(host, listed)?;
 		for file in files.into_iter().rev() {
 			for &(id, names) in NAMES {
-				if catalog.as_ref().is_some_and(|c| c.version(id).is_some()) {
+				if catalog.version(id).is_some() {
 					continue;
 				}
 				if let Some(&name) = names
@@ -340,13 +332,30 @@ impl Catalog {
 						installed:         false,
 						source:            Some(Source { path: Some(file.path.clone()) }),
 					};
-					catalog
-						.get_or_insert_with(|| Self { host, tools: Vec::new() })
-						.tools
-						.push((id, name, version));
+					catalog.tools.push((id, name, version));
 				}
 			}
 		}
+		(!catalog.tools.is_empty() || catalog.configured).then_some(catalog)
+	}
+
+	/// `mise ls --global --json`. An empty object is a working mise with no
+	/// resolved global tools yet; only [`Self::read`] decides whether that
+	/// is a catalog.
+	fn parse(host: Host, out: &[u8]) -> Option<Self> {
+		let mut records: std::collections::BTreeMap<String, Vec<Version>> =
+			serde_json::from_slice(out).ok()?;
+		let configured = !records.is_empty();
+		let tools = NAMES
+			.iter()
+			.filter_map(|&(id, names)| {
+				names.iter().find_map(|&name| {
+					let v = records.remove(name)?.into_iter().next()?;
+					Some((id, name, v))
+				})
+			})
+			.collect();
+		Some(Self { host, tools, configured })
 	}
 
 	pub(crate) fn version(&self, id: &str) -> Option<&Version> {
@@ -361,15 +370,28 @@ impl Catalog {
 		self.version(id).is_some_and(|v| v.installed)
 	}
 
+	/// What an agent block runs for the installed global request of `id`:
+	/// that exact version, with installs off. A bare `mise x -- <cli>`
+	/// resolves the pane's directory, so a project pin or a missing
+	/// unrelated tool would trigger an install before the agent starts.
+	pub(crate) fn launch(&self, id: &str) -> Option<String> {
+		let (cli, name, v) = self.tools.iter().find(|(cli, ..)| *cli == id)?;
+		let version = v.version.as_deref().filter(|_| v.installed)?;
+		(v.requested_version.as_deref() != Some("system"))
+			.then(|| format!("env MISE_AUTO_INSTALL=0 mise x {name}@{version} -- {cli}"))
+	}
+
 	pub(crate) fn status(&self, id: &str) -> String {
 		let host = self.host.label();
 		let Some(v) = self.version(id) else {
-			return format!("Install {id} with {host}");
+			return tr!("stage.managed.mise_install_with", tool = id, host = host);
 		};
 		let mut words = match (&v.version, v.installed) {
 			(Some(version), true) => format!("{id} {version}"),
-			(Some(version), false) => format!("{id} {version} · not installed"),
-			(None, _) => format!("{id} · not installed"),
+			(Some(version), false) => {
+				tr!("stage.managed.mise_version_not_installed", tool = id, version = version.as_str())
+			},
+			(None, _) => tr!("stage.managed.mise_not_installed", tool = id),
 		};
 		if self.host.wsl() {
 			words.push_str(" · WSL");
@@ -379,7 +401,8 @@ impl Catalog {
 		}
 		if let Some(request) = &v.requested_version {
 			if Some(request) == v.version.as_ref() {
-				words.push_str(" · pinned");
+				words.push_str(" · ");
+				words.push_str(&tr!("stage.managed.mise_pinned"));
 			} else {
 				words.push_str(" · ");
 				words.push_str(request);
@@ -445,12 +468,13 @@ pub(crate) struct Request {
 }
 
 impl Request {
-	pub(crate) fn label(self) -> &'static str {
+	pub(crate) fn label(self) -> String {
 		match self.op {
-			Op::Use => "Add to mise",
-			Op::Install => "Install with mise",
-			Op::Upgrade => "Update with mise",
+			Op::Use => tr!("stage.managed.mise_add"),
+			Op::Install => tr!("stage.managed.mise_install"),
+			Op::Upgrade => tr!("stage.managed.mise_update"),
 		}
+		.into_owned()
 	}
 
 	pub(crate) fn adds_config(self) -> bool {
@@ -472,19 +496,18 @@ impl Request {
 	pub(crate) fn hint(self) -> String {
 		let host = self.host.label();
 		match self.op {
-			Op::Use => format!("Adds {} to your global {host} config and installs it.", self.name),
-			Op::Install => format!("Install the version requested by your {host} config."),
-			Op::Upgrade => {
-				format!("{host} controls automatic updates. Updating keeps your version request.")
-			},
+			Op::Use => tr!("stage.managed.mise_adds", tool = self.name, host = host),
+			Op::Install => tr!("stage.managed.mise_installs_request", host = host),
+			Op::Upgrade => tr!("stage.managed.mise_controls_updates", host = host),
 		}
 	}
 
 	/// Re-read before acting: an old Add button must never replace a pin
-	/// written since Settings opened. Never retry through Tern's installer.
+	/// written since Settings opened, and a probe that can't finish proves
+	/// nothing (no catalog, so no request). Never retry through Tern's
+	/// installer.
 	pub(super) fn run(self) -> Result<Arc<Catalog>, String> {
-		let changed =
-			|| String::from("The mise configuration changed. Reopen Settings and try again.");
+		let changed = || tr!("stage.managed.mise_config_changed").into_owned();
 		if self.host.read().and_then(|c| c.request(self.id)) != Some(self) {
 			return Err(changed());
 		}
@@ -492,7 +515,7 @@ impl Request {
 		cmd.args(self.args()).arg(self.name);
 		bounded::output(cmd, None, Instant::now() + Duration::from_mins(5), 4 << 20).map_err(
 			|e| match e {
-				bounded::Bounded::NotFound => String::from("mise not found"),
+				bounded::Bounded::NotFound => tr!("stage.managed.mise_not_found").into_owned(),
 				bounded::Bounded::Failed(why) => format!("mise {}: {why}", self.args()[0]),
 			},
 		)?;
@@ -512,12 +535,12 @@ mod tests {
 
 	#[test]
 	fn global_requests_are_scoped_to_their_login_and_keep_pins() {
-		let c = Catalog::parse(Host::Wsl, br#"{
+		let c = Catalog::read(Host::Wsl, br#"{
 			"oh-my-pi": [{"version":"19.8.12","requested_version":"19.8.12","installed":true}],
 			"claude-code": [{"version":"2.1.358","requested_version":"latest","installed":false,"active":false}],
 			"npm:@openai/codex": [{"version":"0.180.0","requested_version":"latest","installed":true}],
 			"copilot": [{"version":"system","requested_version":"system","installed":true}]
-		}"#).unwrap();
+		}"#, b"[]").unwrap();
 		let omp = c.request("omp").unwrap();
 		assert_eq!((omp.host, omp.name), (Host::Wsl, "oh-my-pi"));
 		assert_eq!(omp.args(), ["upgrade", "--global"]);
@@ -535,11 +558,16 @@ mod tests {
 
 	#[test]
 	fn empty_or_unreadable_config_does_not_change_the_installer() {
-		for output in [b"{}".as_slice(), b"broken"] {
-			assert!(Catalog::parse(Host::Native, output).is_none());
+		for (listed, config) in [
+			(b"{}".as_slice(), b"[]".as_slice()),
+			(b"broken", b"[]"),
+			(br#"{"node":[{"version":"24","installed":true}]}"#, b"broken"),
+		] {
+			assert!(Catalog::read(Host::Native, listed, config).is_none());
 		}
 		let c =
-			Catalog::parse(Host::Native, br#"{"node":[{"version":"24","installed":true}]}"#).unwrap();
+			Catalog::read(Host::Native, br#"{"node":[{"version":"24","installed":true}]}"#, b"[]")
+				.unwrap();
 		assert!(owns(&OMP, None, false, Some(&c)));
 		assert!(!owns(&OMP, None, true, Some(&c)));
 		assert_eq!(c.request("omp").unwrap().args(), ["use", "--global"]);
@@ -547,18 +575,43 @@ mod tests {
 
 	#[test]
 	fn an_uncached_request_cannot_be_overwritten_by_add_to_mise() {
-		let mut c = Catalog::parse(Host::Native, b"{}");
-		Catalog::include_unresolved(
-			&mut c,
+		let c = Catalog::read(
 			Host::Native,
+			b"{}",
 			br#"[{"path":"C:\\config\\mise\\config.toml","tools":["oh-my-pi","claude-code"]}]"#,
-		);
-		let c = c.unwrap();
+		)
+		.unwrap();
 		assert!(!c.installed("omp"));
 		assert_eq!(c.request("omp").unwrap().op, Op::Install);
 		let claude = c.request("claude").unwrap();
 		assert_eq!((claude.op, claude.name), (Op::Install, "claude-code"));
 		assert!(c.request("codex").unwrap().adds_config());
+		// Not installed: nothing to launch, so no agent row either.
+		assert_eq!(c.launch("omp"), None);
+	}
+
+	#[test]
+	fn an_installed_request_launches_its_exact_version_without_installing() {
+		let c = Catalog::read(
+			Host::Wsl,
+			br#"{
+				"oh-my-pi": [{"version":"19.8.12","requested_version":"19.8.12","installed":true}],
+				"claude-code": [{"version":"2.1.358","requested_version":"latest","installed":true}],
+				"copilot": [{"version":"system","requested_version":"system","installed":true}]
+			}"#,
+			b"[]",
+		)
+		.unwrap();
+		assert_eq!(
+			c.launch("omp").as_deref(),
+			Some("env MISE_AUTO_INSTALL=0 mise x oh-my-pi@19.8.12 -- omp")
+		);
+		assert_eq!(
+			c.launch("claude").as_deref(),
+			Some("env MISE_AUTO_INSTALL=0 mise x claude-code@2.1.358 -- claude")
+		);
+		// `system` is whatever the PATH has: nothing of mise's to pin.
+		assert_eq!(c.launch("copilot"), None);
 	}
 
 	#[test]

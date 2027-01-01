@@ -114,7 +114,7 @@ pub fn discrete(settings: &AgentSettings) -> AgentSettings {
 fn choices(model: &TernPrefsModel) -> Vec<(String, String, String)> {
 	#[cfg(desktop)]
 	let (omp, found): (bool, Vec<(String, String, String)>) = (
-		model.agents_omp,
+		model.agents_omp.is_some(),
 		model
 			.agents_list
 			.iter()
@@ -141,7 +141,14 @@ fn choices(model: &TernPrefsModel) -> Vec<(String, String, String)> {
 	} else {
 		stencil_i18n::tr!("prefs.agents.not_found").into_owned()
 	};
-	std::iter::once((String::from("omp"), String::from(DEFAULT_AGENT), sub))
+	#[cfg(desktop)]
+	let omp = model
+		.agents_omp
+		.clone()
+		.unwrap_or_else(|| String::from(DEFAULT_AGENT));
+	#[cfg(not(desktop))]
+	let omp = String::from(DEFAULT_AGENT);
+	std::iter::once((String::from("omp"), omp, sub))
 		.chain(found)
 		.collect()
 }
@@ -855,7 +862,13 @@ fn acp_chats(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) 
 			} else {
 				request.hint()
 			};
-			let ctl = actions(doc, prefs, sec, &format!("Managed by {}", c.host.label()), &hint);
+			let ctl = actions(
+				doc,
+				prefs,
+				sec,
+				&stencil_i18n::tr!("stage.managed.managed_by_host", host = c.host.label()),
+				&hint,
+			);
 			let button = doc.create(Tag::Button);
 			doc.append(ctl, button);
 			ui!(patch doc, button =>
@@ -888,7 +901,7 @@ fn acp_chats(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) 
 		};
 		if mise.is_none() || matches!(agent.launch, Launch::Npm { .. }) {
 			let (label, hint) = if mise.is_some() {
-				(String::from("ACP adapter"), adapter.trim().to_owned())
+				(stencil_i18n::tr!("prefs.agents.acp_adapter").into_owned(), adapter.trim().to_owned())
 			} else {
 				(
 					stencil_i18n::tr!("prefs.agents.command_line_tool").into_owned(),

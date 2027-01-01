@@ -562,8 +562,11 @@ struct State {
 	/// The user asked Tern to manage omp (and hasn't asked it to stop).
 	#[serde(default)]
 	managed:    bool,
-	/// A mise request superseded a Tern install. Keep its versions until
-	/// the user chooses Stop managing, but don't launch or update it.
+	/// mise installed what the current shell's global request names, so
+	/// Tern's copy steps aside: it keeps its versions (until Stop
+	/// managing) but isn't launched, linked or updated. Cleared again, and
+	/// the copy relinked, once that installed request goes away
+	/// ([`defer_to_mise`]).
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	deferred:   bool,
 	/// Unix seconds of the last check that got an answer.
@@ -1858,39 +1861,42 @@ pub enum Busy {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Report {
 	/// The current login's global requests, shared with the agent picker.
-	pub(crate) catalog: Option<Arc<mise::Catalog>>,
+	pub(crate) catalog:   Option<Arc<mise::Catalog>>,
+	/// The mise operation this report finishes, and why it failed: set on
+	/// that operation's own report only, never on a refresh's.
+	pub(crate) mise_done: Option<(mise::Request, Option<String>)>,
 	/// This tool belongs to mise, including a shim with no global request.
-	pub(crate) mise:    bool,
+	pub(crate) mise:      bool,
 	/// Tern manages omp (the user asked).
-	pub managed:        bool,
+	pub managed:          bool,
 	/// The version `bin/omp` runs.
-	pub installed:      Option<String>,
+	pub installed:        Option<String>,
 	/// How it got there ([`Installed::via`]).
-	pub via:            Option<Via>,
+	pub via:              Option<Via>,
 	/// When a check last got an answer (Unix seconds; 0: never).
-	pub checked:        u64,
+	pub checked:          u64,
 	/// That answer: nothing published for this target yet.
-	pub no_build:       bool,
+	pub no_build:         bool,
 	/// What is under way.
-	pub busy:           Option<Busy>,
+	pub busy:             Option<Busy>,
 	/// Why the last check, install or stop failed.
-	pub failed:         Option<String>,
+	pub failed:           Option<String>,
 	/// Where the user's own shells find Tern's omp: the link Tern made
 	/// (macOS, Linux) or `bin` on the user's `Path` (Windows).
-	pub link:           Option<PathBuf>,
+	pub link:             Option<PathBuf>,
 	/// The first other omp on the login shell's `PATH` (the user's `Path`
 	/// on Windows).
-	pub other:          Option<Other>,
+	pub other:            Option<Other>,
 	/// No folder for omp (no home).
-	pub no_root:        bool,
+	pub no_root:          bool,
 	/// Offer omp now (to install it, or to manage the one the user has): this
 	/// window claimed the first-time offer ([`claim_offer`]), recorded as
 	/// shown.
-	pub offer:          Option<OfferKind>,
+	pub offer:            Option<OfferKind>,
 	/// A newer version waiting for its patch from the build service.
-	pub waiting:        Option<String>,
+	pub waiting:          Option<String>,
 	/// What holds an engine's link path when it isn't Tern's link.
-	pub occupant:       Option<Occupant>,
+	pub occupant:         Option<Occupant>,
 }
 
 // ------------------------------------------------------------------ worker
@@ -2043,6 +2049,7 @@ fn run(
 	// Windows PATH without omp says nothing about a WSL login.
 	let mut other = survey(&root, outside);
 	let mut failed = defer_to_mise(&root, outside, other.as_ref(), catalog.as_deref()).err();
+	let mut mise_answer: Option<(mise::Request, Option<String>)> = None;
 	let settled =
 		|other: &Option<Other>, catalog: &Option<Arc<mise::Catalog>>, failed: &Option<String>| {
 			let state = root.load();
@@ -2051,6 +2058,7 @@ fn run(
 			Report {
 				mise,
 				catalog: catalog.clone(),
+				mise_done: None,
 				..report(&root, &state, None, failed.clone(), other.clone())
 			}
 		};
@@ -2091,6 +2099,9 @@ fn run(
 					other = survey(&root, outside);
 					defer_to_mise(&root, outside, other.as_ref(), catalog.as_deref())
 				});
+				// Only this operation's own report answers it: a Refresh
+				// settling meanwhile is not its outcome.
+				mise_answer = Some((request, result.clone().err()));
 				Some(result)
 			},
 			Some(Job::Install | Job::Check) if owned => None,
@@ -2126,25 +2137,44 @@ fn run(
 				tracing::warn!(tool = root.tool.name, reason = %why, "tool manager failed");
 			}
 		}
-		emit(settled(&other, &catalog, &failed));
+		emit(Report { mise_done: mise_answer.take(), ..settled(&other, &catalog, &failed) });
 	}
 }
 
-/// Release only placements Tern made. Keep the old build and the ability
-/// to remove it explicitly. The daemon reads the same state on every spawn.
+/// Whether mise has what takes over a Tern install's launch: an installed
+/// global request in the current shell, or its shim ahead on the `PATH`. A
+/// request with no installed version yet protects the request (no offers,
+/// no takeover) but mustn't leave the user with no omp at all.
+fn supersedes(tool: &Tool, other: Option<&Other>, catalog: Option<&mise::Catalog>) -> bool {
+	other.is_some_and(|o| o.origin == Origin::Mise)
+		|| catalog.is_some_and(|c| c.installed(tool.name))
+}
+
+/// Brings a Tern install's placements in line with who launches the
+/// command now. mise taking over (an installed request, [`supersedes`])
+/// releases only placements Tern made, keeping the old build and the
+/// ability to remove it explicitly; that installed request gone again
+/// (removed, or another shell's login without it) restores them, so Tern's
+/// copy runs and updates as before. The daemon reads the same state on
+/// every spawn.
 fn defer_to_mise(
 	root: &Root,
 	outside: Outside,
 	other: Option<&Other>,
 	catalog: Option<&mise::Catalog>,
 ) -> Result<(), String> {
-	if !mise::owns(root.tool, other, true, catalog) || !root.load().managed {
+	let takes_over = supersedes(root.tool, other, catalog);
+	let state = root.load();
+	if !state.managed || state.deferred == takes_over {
 		return Ok(());
 	}
 	let fail = |e: io::Error| format!("{}: {e}", root.dir().display());
 	let _lock = root.lock(CHECK_LOCK).map_err(fail)?;
 	let state = root.load();
-	if state.managed && !state.deferred {
+	if !state.managed || state.deferred == takes_over {
+		return Ok(());
+	}
+	if takes_over {
 		root
 			.update(|s| {
 				s.deferred = true;
@@ -2156,6 +2186,20 @@ fn defer_to_mise(
 		if state.path_entry || state.link.is_some() {
 			(outside.unlink)(root, &state);
 		}
+	} else {
+		let linked = if root.current().is_file() {
+			(outside.link)(root, &state)
+		} else {
+			global::Linked::default()
+		};
+		root
+			.update(|s| {
+				s.deferred = false;
+				s.link = linked.link;
+				s.path_entry = linked.path_entry;
+			})
+			.map_err(fail)?;
+		tracing::info!(tool = root.tool.name, "mise no longer launches it; Tern's copy is back");
 	}
 	Ok(())
 }
@@ -2175,6 +2219,7 @@ fn report(
 	});
 	Report {
 		catalog: None,
+		mise_done: None,
 		mise: state.deferred,
 		managed: state.managed,
 		installed: installed.map(|installed| installed.version.clone()),

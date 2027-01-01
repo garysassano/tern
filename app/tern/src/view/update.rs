@@ -867,12 +867,17 @@ pub fn section<M: PrefsModel<Settings = crate::settings::Settings>>(
 		.map(|tool| tool.title)
 		.collect();
 	if !tools.is_empty() {
+		let tools = stencil_i18n::format_list(
+			&stencil_i18n::active_locale(),
+			&tools,
+			stencil_i18n::ListStyle::And,
+		);
 		switch(
 			doc,
 			prefs,
 			model,
 			sec,
-			&format!("Update {} automatically", tools.join(", ")),
+			&stencil_i18n::tr!("core.update_view.update_tools_automatically", tools = tools.as_str()),
 			&stencil_i18n::tr!("core.update_view.keep_tools_updated"),
 			|s| s.update_tools,
 			|s, v| s.update_tools = v,
