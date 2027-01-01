@@ -40,6 +40,27 @@ pub fn acp_command(id: &str) -> String {
 	stencil_i18n::tr!("cli.agents.tern_acp", id = stencil_i18n::Arg::display(&id))
 }
 
+/// A CLI in the WSL login is not a Windows ACP adapter. Run that CLI
+/// through mise in the pane's directory; native ACP stays available where
+/// the CLI and its runner are both present.
+pub(crate) fn block_command(
+	agent: &Agent,
+	mise: Option<&crate::managed::mise::Catalog>,
+) -> Option<String> {
+	if agent.source == catalog::Source::BuiltIn
+		&& let Some(c) = mise
+		&& let Some(v) = c.version(&agent.id)
+	{
+		if !v.installed {
+			return None;
+		}
+		if c.host.wsl() || !agent.available {
+			return Some(format!("mise x -- {}", agent.id));
+		}
+	}
+	agent.available.then(|| acp_command(&agent.id))
+}
+
 /// An install or removal Settings started.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Job {
@@ -220,6 +241,21 @@ impl Agents {
 		changed
 	}
 
+	/// Desktop settings scenarios: the built-ins without the user's
+	/// executables, adapter installs or cached registry.
+	pub(crate) fn sample_builtins(&mut self) {
+		let Ok(tmp) = tempfile::tempdir() else { return };
+		let dirs =
+			stencil_acp::Dirs { agents: tmp.path().join("agents"), cache: tmp.path().join("cache") };
+		self.list = catalog::detect(&Inputs {
+			path:     std::ffi::OsStr::new(""),
+			dirs:     &dirs,
+			registry: None,
+			custom:   &[],
+		});
+		self.rev += 1;
+	}
+
 	/// The agents found: built-ins, then custom ones.
 	pub fn list(&self) -> &[Agent] {
 		&self.list
@@ -344,10 +380,10 @@ fn with_fallback(process: OsString) -> OsString {
 	std::env::join_paths(dirs).unwrap_or(process)
 }
 
-/// There is no login shell to fall back from.
-#[cfg(not(unix))]
+/// Use the same user Path (including mise shims) as a new pane.
+#[cfg(windows)]
 fn login_path(_wait_for_path: bool) -> OsString {
-	std::env::var_os("PATH").unwrap_or_default()
+	crate::managed::mise::agent_path()
 }
 
 /// Every agent under `path` (loading the cached registry, fetched again

@@ -312,7 +312,7 @@ fn open(app: &mut Tern, hovered: bool) {
 		let available = match block {
 			Block::Command(command) => command.available(app),
 			#[cfg(desktop)]
-			Block::Omp => app.session.agents.omp(),
+			Block::Omp => super::managed::omp_available(app),
 			#[cfg(not(desktop))]
 			Block::Omp => true,
 		};

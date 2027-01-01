@@ -504,6 +504,9 @@ pub struct TernPrefsModel {
 	/// Whether omp is installed.
 	#[cfg(desktop)]
 	pub(super) agents_omp: bool,
+	/// Global CLI requests in the shell that runs agent blocks.
+	#[cfg(desktop)]
+	pub(super) mise: Option<std::sync::Arc<crate::managed::mise::Catalog>>,
 	/// Discovered ACP agents.
 	#[cfg(desktop)]
 	pub(super) agents_list: Vec<stencil_acp::catalog::Agent>,
@@ -1267,7 +1270,8 @@ fn sync_from_app(app: &mut Tern, force_git: bool) {
 	}
 	#[cfg(desktop)]
 	{
-		m.agents_omp = app.session.agents.omp();
+		m.agents_omp = super::managed::omp_available(app);
+		m.mise = super::managed::catalog(app).cloned();
 		m.agents_list = agents_list;
 		m.agents_jobs = agents_jobs;
 		m.agents_rev = app.session.agents.rev();
@@ -1349,6 +1353,8 @@ pub fn has_focus(app: &Tern) -> bool {
 /// and the search field waits for a tap (focusing it would raise the software
 /// keyboard).
 pub fn open(app: &mut Tern, page: Option<Page>) {
+	#[cfg(desktop)]
+	super::managed::refresh(app);
 	menus::close(app);
 	palette::close(app);
 	let kit = app.prefs.kit;
