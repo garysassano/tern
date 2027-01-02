@@ -287,6 +287,45 @@ fn new_tabs_and_splits_open_the_chosen_kind_and_explicit_blocks_keep_theirs() {
 	assert_eq!(command(&s), None);
 }
 
+#[cfg(desktop)]
+#[test]
+fn default_agent_blocks_follow_the_live_mise_catalog_without_mutating_settings() {
+	let settings = Settings { shell: String::from("pwsh.exe"), ..Settings::default() };
+	let mut s = Session::new(settings, PathBuf::from("/tmp"), true);
+	let v1 = std::sync::Arc::new(
+		crate::managed::mise::Catalog::read(
+			crate::managed::mise::Host::Native,
+			br#"{"oh-my-pi":[{"version":"19.8.12","requested_version":"19.8.12","installed":true}]}"#,
+			b"[]",
+		)
+		.unwrap(),
+	);
+	s.mise = Some(v1);
+	s.new_block(BlockKind::Agent);
+	assert_eq!(
+		s.focused().and_then(|p| p.agent.command.as_deref()),
+		Some("$env:MISE_AUTO_INSTALL='0'; mise x 'oh-my-pi@19.8.12' '--' omp")
+	);
+	assert_eq!(s.settings.agent_command, crate::settings::DEFAULT_AGENT);
+
+	// Upgrading mise updates subsequent agent blocks automatically.
+	let v2 = std::sync::Arc::new(
+		crate::managed::mise::Catalog::read(
+			crate::managed::mise::Host::Native,
+			br#"{"oh-my-pi":[{"version":"19.8.13","requested_version":"latest","installed":true}]}"#,
+			b"[]",
+		)
+		.unwrap(),
+	);
+	s.mise = Some(v2);
+	s.settings.shell = String::from("/bin/zsh");
+	s.new_block(BlockKind::Agent);
+	assert_eq!(
+		s.focused().and_then(|p| p.agent.command.as_deref()),
+		Some("env MISE_AUTO_INSTALL=0 mise x oh-my-pi@19.8.13 -- omp")
+	);
+}
+
 #[test]
 fn panes_with_nothing_to_inherit_start_in_the_start_folder() {
 	let tmp = tempfile::tempdir().expect("tmp");

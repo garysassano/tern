@@ -1038,7 +1038,7 @@ fn mise_protects_the_selected_version_from_takeover_and_queued_updates() {
 	check_once(&root, &stub).unwrap();
 	assert!(root.active());
 	let report = run_jobs(&root, Some(omp_request(true)), vec![Job::Install, Job::Check]);
-	assert!(report.mise && report.offer.is_none() && report.failed.is_none());
+	assert!(report.mise && report.deferred && report.offer.is_none() && report.failed.is_none());
 	assert!(!root.active());
 	assert!(!root.load().due(u64::MAX, true, true));
 	assert_eq!(fs::read(root.current()).unwrap(), build);
@@ -1055,7 +1055,7 @@ fn an_uninstalled_request_keeps_tern_running_its_copy() {
 	// The request protects itself from takeovers and queued updates, but
 	// nothing of mise's runs yet: Tern's omp stays the one launched.
 	let report = run_jobs(&root, Some(omp_request(false)), vec![Job::Install, Job::Check]);
-	assert!(report.mise && report.offer.is_none());
+	assert!(report.mise && !report.deferred && report.offer.is_none());
 	assert!(root.active());
 	assert!(!root.load().deferred);
 }
@@ -1068,11 +1068,58 @@ fn tern_resumes_its_copy_once_the_installed_request_is_gone() {
 	check_once(&root, &stub).unwrap();
 	run_jobs(&root, Some(omp_request(true)), Vec::new());
 	assert!(!root.active());
-	// The request removed, or a shell whose login has none: back to Tern's.
-	let report = run_jobs(&root, None, Vec::new());
-	assert!(!report.mise);
+	// The request removed, or a shell whose login has none: back to Tern's,
+	// with `other` refreshed from the restored link rather than staying stale.
+	let outside = Outside {
+		survey: |_| {
+			Some(Other {
+				path:     PathBuf::from("/opt/homebrew/bin/omp"),
+				origin:   Origin::Homebrew,
+				ahead:    true,
+				checkout: None,
+			})
+		},
+		link: |_, _| Linked {
+			link:       Some(PathBuf::from("/home/me/.local/bin/omp")),
+			path_entry: false,
+			other:      Some(Other {
+				path:     PathBuf::from("/opt/homebrew/bin/omp"),
+				origin:   Origin::Homebrew,
+				ahead:    false,
+				checkout: None,
+			}),
+		},
+		..NOWHERE
+	};
+	let (send, rx) = flume::unbounded();
+	let (tx, events) = flume::unbounded();
+	drop(send);
+	run(Some(root.clone()), "http://127.0.0.1:9", outside, (true, None), &rx, &tx, &Wake::Noop);
+	let report = events.try_iter().last().unwrap();
+	assert!(!report.mise && !report.deferred);
+	assert!(report.other.as_ref().is_some_and(|other| !other.ahead));
 	assert!(root.active());
 	assert!(root.load().due(u64::MAX, true, false));
+}
+
+#[test]
+fn manager_poll_preserves_mise_done_across_coalesced_reports() {
+	let (jobs, _rx) = flume::unbounded();
+	let (tx, events) = flume::unbounded();
+	let manager = Manager { jobs, events, asked: AtomicBool::new(false) };
+	let catalog = omp_request(true);
+	let req = catalog.request("omp").unwrap();
+	tx.send(Report {
+		mise: true,
+		catalog: Some(Arc::clone(&catalog)),
+		mise_done: Some((req, None)),
+		..Report::default()
+	})
+	.unwrap();
+	tx.send(Report { mise: true, catalog: Some(catalog), mise_done: None, ..Report::default() })
+		.unwrap();
+	let polled = manager.poll().expect("coalesced report");
+	assert_eq!(polled.mise_done, Some((req, None)));
 }
 
 #[test]

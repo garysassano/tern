@@ -501,13 +501,16 @@ pub struct TernPrefsModel {
 	pub(super) push_live_offered: bool,
 	/// Push status line for phone Agents page.
 	pub(super) push_line: Option<String>,
-	/// What the omp choice writes, `None` while there is no omp to run
+	/// Non-`None` while omp can launch in this window's shell
 	/// ([`super::managed::omp_command`]).
 	#[cfg(desktop)]
 	pub(super) agents_omp: Option<String>,
 	/// Global CLI requests in the shell that runs agent blocks.
 	#[cfg(desktop)]
 	pub(super) mise: Option<std::sync::Arc<crate::managed::mise::Catalog>>,
+	/// The mise request currently running, if any.
+	#[cfg(desktop)]
+	pub(super) mise_busy: Option<crate::managed::mise::Request>,
 	/// Discovered ACP agents.
 	#[cfg(desktop)]
 	pub(super) agents_list: Vec<stencil_acp::catalog::Agent>,
@@ -1273,6 +1276,7 @@ fn sync_from_app(app: &mut Tern, force_git: bool) {
 	{
 		m.agents_omp = super::managed::omp_command(app);
 		m.mise = super::managed::catalog(app).cloned();
+		m.mise_busy = super::managed::busy_mise(app);
 		m.agents_list = agents_list;
 		m.agents_jobs = agents_jobs;
 		m.agents_rev = app.session.agents.rev();

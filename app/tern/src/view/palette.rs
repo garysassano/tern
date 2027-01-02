@@ -2321,6 +2321,7 @@ fn agent_items(app: &Tern) -> Vec<Item> {
 	let catalog = super::managed::catalog(app)
 		.filter(|_| local)
 		.map(AsRef::as_ref);
+	let shell = &app.session.settings.shell;
 	let omp = if local {
 		super::managed::omp_command(app)
 	} else {
@@ -2328,27 +2329,34 @@ fn agent_items(app: &Tern) -> Vec<Item> {
 			.omp()
 			.then(|| String::from(crate::settings::DEFAULT_AGENT))
 	}
-	.map(|command| ("omp", "omp", String::new(), command));
+	.map(|command| {
+		("omp", "omp", String::new(), command, String::from(crate::settings::DEFAULT_AGENT))
+	});
 	let acp = agents.list().iter().filter_map(|agent| {
-		let command = crate::agents::block_command(agent, catalog)?;
-		let version = if let Some(c) = catalog.filter(|c| c.installed(&agent.id)) {
+		let command = crate::agents::block_command(agent, catalog, shell)?;
+		let version = if agent.source == stencil_acp::catalog::Source::BuiltIn
+			&& let Some(c) = catalog
+			&& c
+				.version(&agent.id)
+				.is_some_and(|v| v.installed && !v.is_system())
+		{
 			c.host.label().to_owned()
 		} else {
 			agent.version.clone().unwrap_or_default()
 		};
-		Some((&*agent.id, &*agent.name, version, command))
+		Some((&*agent.id, &*agent.name, version, command, crate::agents::acp_command(&agent.id)))
 	});
 	let default = app.session.settings.agent_command.trim();
 	let mut commands = Vec::new();
 	let mut out = Vec::new();
-	for (id, name, version, command) in omp.into_iter().chain(acp) {
+	for (id, name, version, command, logical) in omp.into_iter().chain(acp) {
 		out.push(Item {
 			action: Action::AgentBlock(commands.len()),
 			group:  "Agents".into(),
 			icon:   crate::program::Program::named(id).icon().any(),
 			label:  stencil_i18n::tr!("core.palette.new_name_block", name = name),
 			sub:    version,
-			keys:   if command == default {
+			keys:   if command == default || logical == default {
 				Command::NewAgentBlock.keys()
 			} else {
 				Vec::new()

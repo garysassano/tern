@@ -51,19 +51,43 @@ pub fn acp_command(id: &str) -> String {
 pub(crate) fn block_command(
 	agent: &Agent,
 	mise: Option<&crate::managed::mise::Catalog>,
+	shell: &str,
 ) -> Option<String> {
 	if agent.source == catalog::Source::BuiltIn
 		&& let Some(c) = mise
-		&& c.version(&agent.id).is_some()
+		&& let Some(v) = c.version(&agent.id)
 	{
 		if c.host.wsl() || !agent.available {
-			return c.launch(&agent.id);
+			return c.launch(&agent.id, shell);
 		}
-		if !c.installed(&agent.id) {
+		if !v.installed {
 			return None;
 		}
 	}
 	agent.available.then(|| acp_command(&agent.id))
+}
+
+/// What omp's entry points (the palette, the new-block strip, default
+/// agent blocks) run in `shell`, and so whether omp is available at all.
+/// A non-system global mise request decides when present: its exact
+/// installed version with installs off, or Tern's own active copy while
+/// the request is not installed yet; otherwise the `omp` found on `PATH`.
+pub(crate) fn omp_launch(
+	catalog: Option<&crate::managed::mise::Catalog>,
+	shell: &str,
+	on_path: bool,
+	tern_active: bool,
+) -> Option<String> {
+	if let Some(c) = catalog
+		&& let Some(v) = c.version("omp")
+		&& !v.is_system()
+	{
+		if let Some(command) = c.launch("omp", shell) {
+			return Some(command);
+		}
+		return tern_active.then(|| String::from(crate::settings::DEFAULT_AGENT));
+	}
+	on_path.then(|| String::from(crate::settings::DEFAULT_AGENT))
 }
 
 /// An install or removal Settings started.
@@ -503,4 +527,104 @@ exec /bin/sh -c "$4"
 		.expect("refreshed detection");
 	agents.poll();
 	assert!(found(&agents), "Copilot is available on the login shell's PATH");
+}
+
+#[cfg(test)]
+mod mise_tests {
+	use super::*;
+	use crate::managed::mise::{Catalog, Host};
+
+	fn builtin(id: &str, available: bool) -> Agent {
+		Agent {
+			id: id.into(),
+			name: id.into(),
+			cli: Some(id.into()),
+			cli_path: available.then(|| std::path::PathBuf::from(format!("/usr/bin/{id}"))),
+			launch: catalog::Launch::Native { args: Vec::new() },
+			source: catalog::Source::BuiltIn,
+			version: None,
+			icon: catalog::AgentIcon::None,
+			installed: None,
+			available,
+			typed: true,
+			host_tools: true,
+		}
+	}
+
+	#[test]
+	fn omp_launch_keeps_system_and_active_tern_copies_usable() {
+		let system = Catalog::read(
+			Host::Native,
+			br#"{"oh-my-pi":[{"version":"system","requested_version":"system","installed":true}]}"#,
+			b"[]",
+		)
+		.unwrap();
+		assert_eq!(omp_launch(Some(&system), "/bin/zsh", true, false).as_deref(), Some("omp"));
+		assert_eq!(omp_launch(Some(&system), "/bin/zsh", false, false), None);
+
+		let uninstalled = Catalog::read(
+			Host::Native,
+			br#"{"oh-my-pi":[{"version":"19.8.12","requested_version":"19.8.12","installed":false}]}"#,
+			b"[]",
+		)
+		.unwrap();
+		assert_eq!(omp_launch(Some(&uninstalled), "/bin/zsh", true, false), None);
+		assert_eq!(
+			omp_launch(Some(&uninstalled), "/bin/zsh", true, true).as_deref(),
+			Some("omp"),
+			"an active Tern copy stays launchable until mise installs its request"
+		);
+
+		let installed = Catalog::read(
+			Host::Native,
+			br#"{"oh-my-pi":[{"version":"19.8.12","requested_version":"19.8.12","installed":true}]}"#,
+			b"[]",
+		)
+		.unwrap();
+		assert_eq!(
+			omp_launch(Some(&installed), "pwsh.exe", false, false).as_deref(),
+			Some("$env:MISE_AUTO_INSTALL='0'; mise x 'oh-my-pi@19.8.12' '--' omp")
+		);
+	}
+
+	#[test]
+	fn block_command_respects_builtin_source_shell_and_system_requests() {
+		let wsl = Catalog::read(
+			Host::Wsl,
+			br#"{
+				"claude-code":[{"version":"2.1.358","requested_version":"latest","installed":true}],
+				"codex":[{"version":"0.180.0","requested_version":"latest","installed":false}]
+			}"#,
+			b"[]",
+		)
+		.unwrap();
+		assert_eq!(
+			block_command(&builtin("claude", true), Some(&wsl), "wsl.exe").as_deref(),
+			Some("env MISE_AUTO_INSTALL=0 mise x claude-code@2.1.358 -- claude")
+		);
+		assert_eq!(block_command(&builtin("codex", true), Some(&wsl), "wsl.exe"), None);
+
+		// A custom agent whose id collides with a built-in ignores the mise
+		// catalog.
+		let mut custom = builtin("claude", true);
+		custom.source = catalog::Source::Custom;
+		assert_eq!(block_command(&custom, Some(&wsl), "wsl.exe").as_deref(), Some("tern acp claude"));
+
+		// Native ACP stays preferred when available, falling back to
+		// shell-formatted mise x.
+		let native = Catalog::read(
+			Host::Native,
+			br#"{"claude-code":[{"version":"2.1.358","requested_version":"latest","installed":true}]}"#,
+			b"[]",
+		)
+		.unwrap();
+		assert_eq!(
+			block_command(&builtin("claude", true), Some(&native), "pwsh.exe").as_deref(),
+			Some("tern acp claude")
+		);
+		assert_eq!(
+			block_command(&builtin("claude", false), Some(&native), "pwsh.exe").as_deref(),
+			Some("$env:MISE_AUTO_INSTALL='0'; mise x 'claude-code@2.1.358' '--' claude")
+		);
+	}
 }

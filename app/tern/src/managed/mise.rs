@@ -92,7 +92,14 @@ pub(crate) fn with_shims(env: Option<&[(String, String)]>, path: OsString) -> Os
 	let Some(dir) = dir.filter(|d| d.is_absolute() && d.is_dir()) else {
 		return path;
 	};
-	if std::env::split_paths(&path).any(|p| p.as_os_str().eq_ignore_ascii_case(dir.as_os_str())) {
+	let norm = |p: &Path| {
+		p.to_string_lossy()
+			.replace('/', "\\")
+			.trim_end_matches('\\')
+			.to_ascii_lowercase()
+	};
+	let target = norm(&dir);
+	if std::env::split_paths(&path).any(|p| norm(&p) == target) {
 		return path;
 	}
 	std::env::join_paths(std::env::split_paths(&path).chain([dir])).unwrap_or(path)
@@ -182,13 +189,19 @@ impl Host {
 			},
 			#[cfg(any(windows, test))]
 			Self::Wsl => {
+				// Startup files in `-l -i` may `cd ~`; move back to `/` after
+				// they run so `~/mise.toml` never counts as global, and keep
+				// `~/.local/bin` as a fallback just as `native()` does.
 				let script = if probe {
 					crate::profile::wsl_login!(
-						"export MISE_OFFLINE=1 MISE_AUTO_INSTALL=0 MISE_CEILING_PATHS=/; exec mise \
-						 \"$@\""
+						"cd / || exit 1; export MISE_OFFLINE=1 MISE_AUTO_INSTALL=0 \
+						 MISE_CEILING_PATHS=/; PATH=\"$PATH:$HOME/.local/bin\"; exec mise \"$@\""
 					)
 				} else {
-					crate::profile::wsl_login!("export MISE_CEILING_PATHS=/; exec mise \"$@\"")
+					crate::profile::wsl_login!(
+						"cd / || exit 1; export MISE_CEILING_PATHS=/; PATH=\"$PATH:$HOME/.local/bin\"; \
+						 exec mise \"$@\""
+					)
 				};
 				let mut cmd = Command::new("wsl.exe");
 				cmd.env("WSL_UTF8", "1")
@@ -205,7 +218,12 @@ impl Host {
 	/// prove a request absent before Add runs `use --global`, which would
 	/// overwrite it. Without that proof there is no catalog at all.
 	fn read(self) -> Option<Catalog> {
-		let deadline = Instant::now() + Duration::from_secs(8);
+		let timeout = if self.wsl() {
+			Duration::from_secs(20)
+		} else {
+			Duration::from_secs(8)
+		};
+		let deadline = Instant::now() + timeout;
 		let query = |args: &[&str]| {
 			let mut cmd = self.command(true)?;
 			cmd.args(args);
@@ -253,8 +271,15 @@ impl Discovery {
 pub(crate) struct Version {
 	version:              Option<String>,
 	requested_version:    Option<String>,
+	#[serde(default)]
 	pub(crate) installed: bool,
 	source:               Option<Source>,
+}
+
+impl Version {
+	pub(crate) fn is_system(&self) -> bool {
+		self.requested_version.as_deref() == Some("system")
+	}
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -271,6 +296,7 @@ const NAMES: &[(&str, &[&str])] = &[
 		"claude-code",
 		"npm:@anthropic-ai/claude-code",
 		"aqua:anthropics/claude-code",
+		"http:claude",
 	]),
 	("codex", &["codex", "npm:@openai/codex", "aqua:openai/codex"]),
 	("copilot", &[
@@ -280,7 +306,7 @@ const NAMES: &[(&str, &[&str])] = &[
 		"aqua:github/copilot-cli",
 		"npm:@github/copilot",
 	]),
-	("agy", &["antigravity-cli", "agy"]),
+	("agy", &["antigravity-cli", "aqua:google-antigravity/antigravity-cli", "agy"]),
 	("opencode", &[
 		"opencode",
 		"npm:opencode-ai",
@@ -313,11 +339,15 @@ impl Catalog {
 		#[derive(Deserialize)]
 		struct Config {
 			path:  String,
+			#[serde(default)]
 			tools: Vec<String>,
 		}
 		let files = serde_json::from_slice::<Vec<Config>>(config).ok()?;
 		let mut catalog = Self::parse(host, listed)?;
-		for file in files.into_iter().rev() {
+		catalog.configured |= files.iter().any(|file| !file.tools.is_empty());
+		// `mise config ls --json` orders files highest-precedence first
+		// (`config.local.toml` ahead of `config.toml`).
+		for file in &files {
 			for &(id, names) in NAMES {
 				if catalog.version(id).is_some() {
 					continue;
@@ -350,8 +380,12 @@ impl Catalog {
 			.iter()
 			.filter_map(|&(id, names)| {
 				names.iter().find_map(|&name| {
-					let v = records.remove(name)?.into_iter().next()?;
-					Some((id, name, v))
+					let mut versions = records.remove(name)?;
+					if versions.is_empty() {
+						return None;
+					}
+					let pick = versions.iter().position(|v| v.installed).unwrap_or(0);
+					Some((id, name, versions.swap_remove(pick)))
 				})
 			})
 			.collect();
@@ -370,15 +404,35 @@ impl Catalog {
 		self.version(id).is_some_and(|v| v.installed)
 	}
 
-	/// What an agent block runs for the installed global request of `id`:
-	/// that exact version, with installs off. A bare `mise x -- <cli>`
+	/// What an agent block runs for the installed global request of `id` in
+	/// `shell`: that exact version, with installs off. A bare `mise x -- <cli>`
 	/// resolves the pane's directory, so a project pin or a missing
 	/// unrelated tool would trigger an install before the agent starts.
-	pub(crate) fn launch(&self, id: &str) -> Option<String> {
+	pub(crate) fn launch(&self, id: &str, shell: &str) -> Option<String> {
 		let (cli, name, v) = self.tools.iter().find(|(cli, ..)| *cli == id)?;
-		let version = v.version.as_deref().filter(|_| v.installed)?;
-		(v.requested_version.as_deref() != Some("system"))
-			.then(|| format!("env MISE_AUTO_INSTALL=0 mise x {name}@{version} -- {cli}"))
+		let version = v.version.as_deref().filter(|ver| {
+			v.installed && !v.is_system() && super::plain(ver) && !ver.starts_with('-')
+		})?;
+		if self.host.wsl() {
+			return Some(format!("env MISE_AUTO_INSTALL=0 mise x {name}@{version} -- {cli}"));
+		}
+		let program = shell.trim();
+		let program = if program.is_empty() {
+			crate::profile::shell()
+		} else {
+			program
+		};
+		let command = match crate::profile::shell_name(program).as_str() {
+			"pwsh" | "powershell" => {
+				format!("$env:MISE_AUTO_INSTALL='0'; mise x '{name}@{version}' '--' {cli}")
+			},
+			"cmd" => format!("set \"MISE_AUTO_INSTALL=0\" && mise x {name}@{version} -- {cli}"),
+			"nu" => {
+				format!("with-env {{MISE_AUTO_INSTALL: '0'}} {{ mise x '{name}@{version}' -- {cli} }}")
+			},
+			_ => format!("env MISE_AUTO_INSTALL=0 mise x {name}@{version} -- {cli}"),
+		};
+		Some(command)
 	}
 
 	pub(crate) fn status(&self, id: &str) -> String {
@@ -461,10 +515,10 @@ enum Op {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Request {
-	host:          Host,
-	pub(crate) id: &'static str,
-	name:          &'static str,
-	op:            Op,
+	pub(crate) host: Host,
+	pub(crate) id:   &'static str,
+	name:            &'static str,
+	op:              Op,
 }
 
 impl Request {
@@ -587,7 +641,7 @@ mod tests {
 		assert_eq!((claude.op, claude.name), (Op::Install, "claude-code"));
 		assert!(c.request("codex").unwrap().adds_config());
 		// Not installed: nothing to launch, so no agent row either.
-		assert_eq!(c.launch("omp"), None);
+		assert_eq!(c.launch("omp", "/bin/zsh"), None);
 	}
 
 	#[test]
@@ -603,15 +657,93 @@ mod tests {
 		)
 		.unwrap();
 		assert_eq!(
-			c.launch("omp").as_deref(),
+			c.launch("omp", "wsl.exe").as_deref(),
 			Some("env MISE_AUTO_INSTALL=0 mise x oh-my-pi@19.8.12 -- omp")
 		);
 		assert_eq!(
-			c.launch("claude").as_deref(),
+			c.launch("claude", "wsl.exe").as_deref(),
 			Some("env MISE_AUTO_INSTALL=0 mise x claude-code@2.1.358 -- claude")
 		);
 		// `system` is whatever the PATH has: nothing of mise's to pin.
-		assert_eq!(c.launch("copilot"), None);
+		assert_eq!(c.launch("copilot", "wsl.exe"), None);
+
+		// Native shells format the env assignment for the configured shell.
+		let native = Catalog::read(
+			Host::Native,
+			br#"{
+				"oh-my-pi": [{"version":"19.8.12","requested_version":"19.8.12","installed":true}],
+				"npm:@openai/codex": [{"version":"0.180.0","requested_version":"latest","installed":true}],
+				"claude": [{"version":"1.0; rm -rf /","requested_version":"latest","installed":true}]
+			}"#,
+			b"[]",
+		)
+		.unwrap();
+		assert_eq!(
+			native.launch("omp", "/bin/zsh").as_deref(),
+			Some("env MISE_AUTO_INSTALL=0 mise x oh-my-pi@19.8.12 -- omp")
+		);
+		assert_eq!(
+			native.launch("omp", "pwsh.exe").as_deref(),
+			Some("$env:MISE_AUTO_INSTALL='0'; mise x 'oh-my-pi@19.8.12' '--' omp")
+		);
+		assert_eq!(
+			native.launch("codex", "powershell.exe").as_deref(),
+			Some("$env:MISE_AUTO_INSTALL='0'; mise x 'npm:@openai/codex@0.180.0' '--' codex")
+		);
+		assert_eq!(
+			native.launch("omp", "cmd.exe").as_deref(),
+			Some(r#"set "MISE_AUTO_INSTALL=0" && mise x oh-my-pi@19.8.12 -- omp"#)
+		);
+		assert_eq!(
+			native.launch("omp", "nu").as_deref(),
+			Some("with-env {MISE_AUTO_INSTALL: '0'} { mise x 'oh-my-pi@19.8.12' -- omp }")
+		);
+		// Unsafe version strings are never interpolated into a shell command.
+		assert_eq!(native.launch("claude", "/bin/zsh"), None);
+	}
+
+	#[test]
+	fn higher_precedence_configs_uncached_tools_and_multi_version_arrays_are_respected() {
+		// `config ls` lists higher-precedence files first (`config.local.toml`
+		// before `config.toml`).
+		let c = Catalog::read(
+			Host::Native,
+			b"{}",
+			br#"[
+				{"path":"/home/me/.config/mise/config.local.toml","tools":["github:can1357/oh-my-pi"]},
+				{"path":"/home/me/.config/mise/config.toml","tools":["oh-my-pi"]}
+			]"#,
+		)
+		.unwrap();
+		assert_eq!(c.request("omp").unwrap().name, "github:can1357/oh-my-pi");
+		assert!(c.status("omp").contains("config.local.toml"));
+
+		// A global config whose only tools are uncached floating non-agent tools
+		// still counts.
+		let other = Catalog::read(
+			Host::Native,
+			b"{}",
+			br#"[{"path":"/home/me/.config/mise/config.toml","tools":["node"]}]"#,
+		)
+		.unwrap();
+		assert!(owns(&OMP, None, false, Some(&other)));
+
+		// Multi-version arrays prefer an installed entry over an earlier
+		// uninstalled one.
+		let multi = Catalog::read(
+			Host::Native,
+			br#"{"oh-my-pi":[
+				{"version":"19.8.10","requested_version":"19.8.10","installed":false},
+				{"version":"19.8.12","requested_version":"19.8.12","installed":true}
+			]}"#,
+			b"[]",
+		)
+		.unwrap();
+		assert!(multi.installed("omp"));
+		assert_eq!(
+			multi.launch("omp", "/bin/zsh").as_deref(),
+			Some("env MISE_AUTO_INSTALL=0 mise x oh-my-pi@19.8.12 -- omp")
+		);
 	}
 
 	#[test]
@@ -637,8 +769,11 @@ mod tests {
 		let path = with_shims(Some(&vars), OsString::from(r"C:\project\bin"));
 		assert_eq!(std::env::split_paths(&path).collect::<Vec<_>>(), [
 			PathBuf::from(r"C:\project\bin"),
-			shims
+			shims.clone()
 		]);
 		assert_eq!(with_shims(Some(&vars), path.clone()), path);
+		// A trailing slash or forward slash is the same directory.
+		let trailing = OsString::from(format!(r"C:\project\bin;{}\", shims.display()));
+		assert_eq!(with_shims(Some(&vars), trailing.clone()), trailing);
 	}
 }

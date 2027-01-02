@@ -1867,6 +1867,8 @@ pub struct Report {
 	pub(crate) mise_done: Option<(mise::Request, Option<String>)>,
 	/// This tool belongs to mise, including a shim with no global request.
 	pub(crate) mise:      bool,
+	/// Tern's copy is paused because mise launches this tool now.
+	pub(crate) deferred:  bool,
 	/// Tern manages omp (the user asked).
 	pub managed:          bool,
 	/// The version `bin/omp` runs.
@@ -2006,13 +2008,16 @@ impl Manager {
 		let _ = self.jobs.send(Job::Stop);
 	}
 
-	/// The latest report since the last poll, offering omp when any of them
-	/// did.
+	/// The latest report since the last poll, preserving any offer or
+	/// completed mise operation carried by an earlier coalesced report.
 	pub fn poll(&self) -> Option<Report> {
 		let mut latest: Option<Report> = None;
 		while let Ok(mut report) = self.events.try_recv() {
 			if !report.mise && report.offer.is_none() {
-				report.offer = latest.and_then(|r| r.offer);
+				report.offer = latest.as_mut().and_then(|r| r.offer.take());
+			}
+			if report.mise_done.is_none() {
+				report.mise_done = latest.as_mut().and_then(|r| r.mise_done.take());
 			}
 			latest = Some(report);
 		}
@@ -2032,10 +2037,10 @@ fn run(
 	events: &Sender<Report>,
 	wake: &Wake,
 ) {
-	let mut last = None;
+	let mut last: Option<Report> = None;
 	let mut emit = |report: Report| {
-		if last.as_ref() != Some(&report) {
-			last = Some(report.clone());
+		if report.mise_done.is_some() || last.as_ref() != Some(&report) {
+			last = Some(Report { mise_done: None, ..report.clone() });
 			if events.send(report).is_ok() {
 				wake.wake();
 			}
@@ -2048,7 +2053,7 @@ fn run(
 	// Resolve ownership before the first actionable report or offer. A
 	// Windows PATH without omp says nothing about a WSL login.
 	let mut other = survey(&root, outside);
-	let mut failed = defer_to_mise(&root, outside, other.as_ref(), catalog.as_deref()).err();
+	let mut failed = defer_to_mise(&root, outside, &mut other, catalog.as_deref()).err();
 	let mut mise_answer: Option<(mise::Request, Option<String>)> = None;
 	let settled =
 		|other: &Option<Other>, catalog: &Option<Arc<mise::Catalog>>, failed: &Option<String>| {
@@ -2085,8 +2090,19 @@ fn run(
 			Some(Job::Refresh(probe)) => {
 				catalog = probe.get(root.tool);
 				other = survey(&root, outside);
-				if let Err(why) = defer_to_mise(&root, outside, other.as_ref(), catalog.as_deref()) {
-					failed = Some(why);
+				match defer_to_mise(&root, outside, &mut other, catalog.as_deref()) {
+					Ok(())
+						if mise::owns(
+							root.tool,
+							other.as_ref(),
+							root.load().managed,
+							catalog.as_deref(),
+						) =>
+					{
+						failed = None;
+					},
+					Ok(()) => {},
+					Err(why) => failed = Some(why),
 				}
 				None
 			},
@@ -2097,12 +2113,21 @@ fn run(
 				let result = request.run().and_then(|after| {
 					catalog = Some(after);
 					other = survey(&root, outside);
-					defer_to_mise(&root, outside, other.as_ref(), catalog.as_deref())
+					defer_to_mise(&root, outside, &mut other, catalog.as_deref())
 				});
 				// Only this operation's own report answers it: a Refresh
-				// settling meanwhile is not its outcome.
+				// settling meanwhile is not its outcome. Another agent's
+				// failure (e.g. Claude routed through omp's worker) must not
+				// leave omp's own status line stuck on that error.
 				mise_answer = Some((request, result.clone().err()));
-				Some(result)
+				if request.id == root.tool.name {
+					Some(result)
+				} else {
+					if let Err(why) = &result {
+						tracing::warn!(tool = request.id, reason = %why, "mise tool operation failed");
+					}
+					None
+				}
 			},
 			Some(Job::Install | Job::Check) if owned => None,
 			Some(Job::Install) => Some(manage(&root, base, outside, &mut progress, &mut other)),
@@ -2160,10 +2185,10 @@ fn supersedes(tool: &Tool, other: Option<&Other>, catalog: Option<&mise::Catalog
 fn defer_to_mise(
 	root: &Root,
 	outside: Outside,
-	other: Option<&Other>,
+	other: &mut Option<Other>,
 	catalog: Option<&mise::Catalog>,
 ) -> Result<(), String> {
-	let takes_over = supersedes(root.tool, other, catalog);
+	let takes_over = supersedes(root.tool, other.as_ref(), catalog);
 	let state = root.load();
 	if !state.managed || state.deferred == takes_over {
 		return Ok(());
@@ -2185,10 +2210,13 @@ fn defer_to_mise(
 		// verifies that a link still belongs to this root.
 		if state.path_entry || state.link.is_some() {
 			(outside.unlink)(root, &state);
+			*other = survey(root, outside);
 		}
 	} else {
 		let linked = if root.current().is_file() {
-			(outside.link)(root, &state)
+			let linked = (outside.link)(root, &state);
+			*other = linked.other.clone();
+			linked
 		} else {
 			global::Linked::default()
 		};
@@ -2221,6 +2249,7 @@ fn report(
 		catalog: None,
 		mise_done: None,
 		mise: state.deferred,
+		deferred: state.deferred,
 		managed: state.managed,
 		installed: installed.map(|installed| installed.version.clone()),
 		via: installed.and_then(|installed| installed.via.clone()),

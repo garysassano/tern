@@ -117,16 +117,18 @@ fn choices(model: &TernPrefsModel) -> Vec<(String, String, String)> {
 		model
 			.agents_list
 			.iter()
-			.filter_map(|agent| {
-				let command = crate::agents::block_command(
+			.filter(|agent| {
+				crate::agents::block_command(
 					agent,
 					model
 						.mise
 						.as_deref()
 						.filter(|_| model.remote_host.is_none()),
-				)?;
-				Some((agent.name.clone(), command, String::new()))
+					&model.settings.shell,
+				)
+				.is_some()
 			})
+			.map(|agent| (agent.name.clone(), crate::agents::acp_command(&agent.id), String::new()))
 			.collect(),
 	);
 	// No catalog on the web and iOS: omp alone.
@@ -140,14 +142,7 @@ fn choices(model: &TernPrefsModel) -> Vec<(String, String, String)> {
 	} else {
 		stencil_i18n::tr!("prefs.agents.not_found").into_owned()
 	};
-	#[cfg(desktop)]
-	let omp = model
-		.agents_omp
-		.clone()
-		.unwrap_or_else(|| String::from(DEFAULT_AGENT));
-	#[cfg(not(desktop))]
-	let omp = String::from(DEFAULT_AGENT);
-	std::iter::once((String::from("omp"), omp, sub))
+	std::iter::once((String::from("omp"), String::from(DEFAULT_AGENT), sub))
 		.chain(found)
 		.collect()
 }
@@ -891,14 +886,22 @@ fn acp_chats(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) 
 				&stencil_i18n::tr!("stage.managed.managed_by_host", host = c.host.label()),
 				&hint,
 			);
-			let button = doc.create(Tag::Button);
-			doc.append(ctl, button);
-			ui!(patch doc, button =>
-				<button class="btn sm" on:click={move |doc: &mut Document, _| {
-					crate::view::defer(doc, move |app| crate::view::managed::run_mise(app, request));
-				}}>{request.label()}</button>
-			);
-			if c.host.wsl() || !c.installed(&agent.id) {
+			if let Some(busy) = model.mise_busy {
+				if busy.id == agent.id {
+					let span = doc.create(Tag::Span);
+					doc.append(ctl, span);
+					ui!(patch doc, span => <span class="pf-db-path">{format!("mise · {}…", busy.id)}</span>);
+				}
+			} else {
+				let button = doc.create(Tag::Button);
+				doc.append(ctl, button);
+				ui!(patch doc, button =>
+					<button class="btn sm" on:click={move |doc: &mut Document, _| {
+						crate::view::defer(doc, move |app| crate::view::managed::run_mise(app, request));
+					}}>{request.label()}</button>
+				);
+			}
+			if c.host.wsl() {
 				continue;
 			}
 		}
@@ -923,7 +926,10 @@ fn acp_chats(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) 
 		};
 		if mise.is_none() || matches!(agent.launch, Launch::Npm { .. }) {
 			let (label, hint) = if mise.is_some() {
-				(stencil_i18n::tr!("prefs.agents.acp_adapter").into_owned(), adapter.trim().to_owned())
+				(
+					stencil_i18n::tr!("prefs.agents.acp_adapter").into_owned(),
+					adapter.trim().trim_start_matches('·').trim().to_owned(),
+				)
 			} else {
 				(
 					stencil_i18n::tr!("prefs.agents.command_line_tool").into_owned(),
@@ -2075,5 +2081,32 @@ mod tests {
 		assert_eq!(agents, ["codex"]);
 		rename_agent(&mut agents, "absent", "x");
 		assert_eq!(agents, ["codex"]);
+	}
+
+	#[test]
+	fn mise_keeps_default_omp_selected_and_formats_acp_adapter_hint_cleanly() {
+		use crate::{
+			session::Session,
+			settings::Settings,
+			view::{Tern, prefs},
+		};
+
+		let mut app = Tern::new(Session::new(Settings::default(), std::env::temp_dir(), true));
+		crate::view::managed::sample_mise(&mut app);
+		let kit = app.prefs.kit;
+		prefs::open(&mut app, Some(prefs::Page::Agents));
+		app.render();
+
+		// Default `agent_command = "omp"` matches the omp choice, not Custom.
+		let model = app.prefs.model.borrow();
+		let list = choices(&model);
+		assert_eq!(chosen(&list, &model.settings.agent_command), Some("omp"));
+		drop(model);
+
+		// The separate ACP adapter row does not start with a stray middle dot.
+		let text = app.ui.text_content(kit.target(&app.ui));
+		assert!(text.contains("ACP adapteradapter installs on first use"), "{text}");
+		assert!(!text.contains("ACP adapter·"), "stray leading dot in ACP adapter hint: {text}");
+		prefs::close(&mut app);
 	}
 }

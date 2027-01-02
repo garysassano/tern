@@ -141,18 +141,32 @@ pub(super) fn catalog(app: &Tern) -> Option<&Arc<mise::Catalog>> {
 /// Settings' default) run in this window's shell, and so whether they show
 /// omp: one answer for both. A global mise request decides when there is
 /// one, since its omp need not be on the `PATH` the shell starts with: its
-/// exact installed version with installs off, else nothing; otherwise the
-/// `omp` the agent scan found.
+/// exact installed version with installs off, or Tern's own active copy
+/// while the request is not installed yet; otherwise the `omp` the agent
+/// scan found.
 pub(super) fn omp_command(app: &Tern) -> Option<String> {
-	omp_launch(catalog(app).map(AsRef::as_ref), app.session.agents.omp())
+	let tern_active = seen(app, &OMP)
+		.report
+		.as_ref()
+		.is_some_and(|r| r.installed.is_some() && !r.deferred);
+	crate::agents::omp_launch(
+		catalog(app).map(AsRef::as_ref),
+		&app.session.settings.shell,
+		app.session.agents.omp(),
+		tern_active,
+	)
 }
 
-/// [`omp_command`] from its inputs.
-pub(super) fn omp_launch(catalog: Option<&mise::Catalog>, on_path: bool) -> Option<String> {
-	match catalog.filter(|c| c.version("omp").is_some()) {
-		Some(c) => c.launch("omp"),
-		None => on_path.then(|| String::from(crate::settings::DEFAULT_AGENT)),
-	}
+/// The mise request currently running on a manager, if any.
+pub(super) fn busy_mise(app: &Tern) -> Option<mise::Request> {
+	app.desktop
+		.managed
+		.0
+		.iter()
+		.find_map(|view| match view.asked {
+			Some(Asked::Mise(request)) => Some(request),
+			_ => None,
+		})
 }
 
 /// Tells the running managers whether to update their tools on their own
@@ -216,9 +230,17 @@ pub fn poll(app: &mut Tern) {
 fn apply(app: &mut Tern, tool: &'static Tool, report: Report) {
 	let before = side(app, tool).report.replace(report);
 	let report = seen(app, tool).report.clone().unwrap_or_default();
+	if tool == &OMP {
+		app.session.mise.clone_from(&report.catalog);
+		app.session.own_omp = report.installed.is_some() && !report.deferred;
+	}
 	let changed = before.as_ref().is_none_or(|old| {
-		old.managed != report.managed || old.mise != report.mise || old.catalog != report.catalog
-	});
+		old.managed != report.managed
+			|| old.deferred != report.deferred
+			|| old.mise != report.mise
+			|| old.catalog != report.catalog
+			|| old.other != report.other
+	}) || report.mise_done.is_some();
 	if let Some(kind) = &report.offer {
 		offer(app, tool, kind);
 	}
@@ -252,10 +274,12 @@ fn apply(app: &mut Tern, tool: &'static Tool, report: Report) {
 			);
 		}
 	}
-	app.render();
+	// Bump Settings before rendering so `Prefs::react` rebuilds with the new
+	// `ManagedState` and `TernPrefsModel` in this same frame.
 	if changed && super::prefs::is_open(app) {
 		super::prefs::refresh(app);
 	}
+	app.render();
 }
 
 /// What a background update's toast adds: what copies already running do
@@ -479,7 +503,7 @@ fn answer_mise(app: &mut Tern, request: mise::Request, report: &Report) {
 			app.session.agents.refresh(&app.session.settings.agents);
 			(
 				ToastLevel::Info,
-				format!("{} · mise", request.id),
+				format!("{} · {}", request.id, request.host.label()),
 				report
 					.catalog
 					.as_ref()
@@ -593,6 +617,10 @@ pub(super) fn run_mise(app: &mut Tern, request: mise::Request) {
 	{
 		view.asked = Some(Asked::Mise(request));
 		manager.mise(request);
+		if super::prefs::is_open(app) {
+			super::prefs::refresh(app);
+		}
+		app.render();
 	}
 }
 
@@ -741,7 +769,9 @@ pub(super) fn describe(app: &Tern, tool: &'static Tool) -> (&'static str, Icon, 
 			("", Icon::Clock, tr!("stage.managed.looking_for", name = AsRef::<str>::as_ref(&name)))
 		};
 	};
-	if let Some(Asked::Mise(job)) = view.asked {
+	if let Some(Asked::Mise(job)) = view.asked
+		&& job.id == tool.name
+	{
 		return ("", Icon::Fetch, format!("mise · {}…", job.id));
 	}
 	if report.no_root {
@@ -751,14 +781,16 @@ pub(super) fn describe(app: &Tern, tool: &'static Tool) -> (&'static str, Icon, 
 			tr!("stage.managed.tern_has_no_folder_to_install_in", name = AsRef::<str>::as_ref(&name),),
 		);
 	}
+	let other_mise_job = matches!(view.asked, Some(Asked::Mise(job)) if job.id != tool.name);
 	match &report.busy {
-		Some(Busy::Checking) => {
+		Some(Busy::Checking) if !other_mise_job => {
 			return (
 				"",
 				Icon::Fetch,
 				tr!("stage.managed.checking_for_updates", name = AsRef::<str>::as_ref(&name),),
 			);
 		},
+		Some(Busy::Checking) => {},
 		Some(Busy::Downloading { version, received, total }) => {
 			let words = if let Some(percent) = received.saturating_mul(100).checked_div(*total) {
 				tr!(
@@ -928,7 +960,9 @@ pub(super) fn describe(app: &Tern, tool: &'static Tool) -> (&'static str, Icon, 
 pub(super) struct ManagedToolState {
 	pub name:      &'static str,
 	pub installed: bool,
+	pub deferred:  bool,
 	pub mise:      bool,
+	pub host:      Option<mise::Host>,
 	pub request:   Option<mise::Request>,
 	pub ready:     bool,
 	pub tone:      &'static str,
@@ -958,13 +992,16 @@ pub(super) fn snapshot(app: &Tern) -> ManagedState {
 				ManagedToolState {
 					name: tool.name,
 					installed: managed(app, tool),
+					deferred: report.is_some_and(|r| r.deferred),
 					tone,
 					icon,
 					words,
 					mise: report.is_some_and(|r| r.mise),
+					host: report.and_then(|r| r.catalog.as_ref().map(|c| c.host)),
 					request: report.and_then(|r| request(tool, r)),
 					ready: view.manager.is_none()
-						|| report.is_some_and(|r| !r.no_root && r.busy.is_none()),
+						|| (view.asked.is_none()
+							&& report.is_some_and(|r| !r.no_root && r.busy.is_none())),
 				}
 			})
 			.collect(),
@@ -1010,11 +1047,15 @@ pub fn section(doc: &mut Document, prefs: stencil_kit::prefs::Prefs, tool: &'sta
 			|| tr!("stage.managed.mise_manage_in_config").into_owned(),
 			mise::Request::hint,
 		);
-		if entry.installed {
+		if entry.installed && entry.deferred {
 			hint.push(' ');
 			hint.push_str(&tr!("stage.managed.mise_copy_paused"));
 		}
-		actions(doc, prefs, sec, &tr!("stage.managed.managed_by_mise"), &hint)
+		let heading = match entry.host {
+			Some(host) => tr!("stage.managed.managed_by_host", host = host.label()),
+			None => tr!("stage.managed.managed_by_mise").into_owned(),
+		};
+		actions(doc, prefs, sec, &heading, &hint)
 	} else {
 		actions(doc, prefs, sec, &tr!("stage.managed.managed_by_tern"), &format!("{what}{after}"))
 	};

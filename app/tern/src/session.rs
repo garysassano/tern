@@ -298,6 +298,15 @@ pub struct Session {
 	/// The ACP agents this machine can open chats with ([`crate::agents`]).
 	#[cfg(desktop)]
 	pub agents:            crate::agents::Agents,
+	/// The local login shell's global mise catalog, synced from the omp
+	/// manager so default agent launches resolve to the current installed
+	/// version without persisting version pins into `settings.json`.
+	#[cfg(desktop)]
+	pub(crate) mise:       Option<std::sync::Arc<crate::managed::mise::Catalog>>,
+	/// Whether Tern's own managed `omp` copy is currently active (installed
+	/// and not deferred to mise).
+	#[cfg(desktop)]
+	pub(crate) own_omp:    bool,
 	/// Bumped when Tern itself may have made or removed a checkout (a
 	/// local command finished, a clone or init completed), so answers
 	/// cached per directory ([`crate::view::git::focused_root`]) are dropped.
@@ -874,6 +883,10 @@ impl Session {
 			repos,
 			#[cfg(desktop)]
 			agents: crate::agents::Agents::default(),
+			#[cfg(desktop)]
+			mise: None,
+			#[cfg(desktop)]
+			own_omp: false,
 			checkout_epoch: 0,
 			plugin: PluginState {
 				ui_models:               Default::default(),
@@ -1667,6 +1680,40 @@ impl Session {
 		}
 	}
 
+	/// Resolves logical built-in agent commands (`omp`, `tern acp <id>`)
+	/// on this machine against the current global `mise` catalog and shell,
+	/// so `settings.agent_command` stays portable across upgrades, shell
+	/// switches and remote hosts while local launches run the exact
+	/// installed global version without triggering installs.
+	#[cfg(desktop)]
+	fn resolve_agent_command(&self, space: u64, command: String) -> String {
+		if !hosts::on_this_machine(hosts::host_of(space)) {
+			return command;
+		}
+		let Some(catalog) = self.mise.as_deref() else {
+			return command;
+		};
+		let trimmed = command.trim();
+		if trimmed == crate::settings::DEFAULT_AGENT {
+			return crate::agents::omp_launch(
+				Some(catalog),
+				&self.settings.shell,
+				self.agents.omp(),
+				self.own_omp,
+			)
+			.unwrap_or(command);
+		}
+		if let Some(agent) = self.agents.list().iter().find(|agent| {
+			agent.source == stencil_acp::catalog::Source::BuiltIn
+				&& crate::agents::acp_command(&agent.id) == trimmed
+		}) && let Some(launched) =
+			crate::agents::block_command(agent, Some(catalog), &self.settings.shell)
+		{
+			return launched;
+		}
+		command
+	}
+
 	/// Adds a block in session `space` in `cwd` running `command` (`None`: the
 	/// shell), or plugin block `plugin` when given, and starts it (once the
 	/// wake exists) under the resource ceilings of tab `into` (an index),
@@ -1683,6 +1730,14 @@ impl Session {
 	) -> u64 {
 		let host = hosts::host_of(space);
 		let id = self.id_on(host);
+		#[cfg(desktop)]
+		let command = command.map(|cmd| {
+			if role == LaunchRole::Auto && plugin.is_none() {
+				self.resolve_agent_command(space, cmd)
+			} else {
+				cmd
+			}
+		});
 		let mut pane = self.launch_pane(id, space, cwd.into(), command);
 		tracing::debug!(id, host, path = %pane.dir.path.display(), "pane created");
 		pane.agent.no_agent =
