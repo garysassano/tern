@@ -593,7 +593,9 @@ mod mise_tests {
 			Host::Wsl,
 			br#"{
 				"claude-code":[{"version":"2.1.358","requested_version":"latest","installed":true}],
-				"codex":[{"version":"0.180.0","requested_version":"latest","installed":false}]
+				"codex":[{"version":"0.180.0","requested_version":"latest","installed":false}],
+				"antigravity-cli":[{"version":"1.6.7","requested_version":"latest","installed":true}],
+				"opencode":[{"version":"2.7.0","requested_version":"latest","installed":true}]
 			}"#,
 			b"[]",
 		)
@@ -603,6 +605,14 @@ mod mise_tests {
 			Some("env MISE_AUTO_INSTALL=0 mise x claude-code@2.1.358 -- claude")
 		);
 		assert_eq!(block_command(&builtin("codex", true), Some(&wsl), "wsl.exe"), None);
+		assert_eq!(
+			block_command(&builtin("agy", false), Some(&wsl), "wsl.exe").as_deref(),
+			Some("env MISE_AUTO_INSTALL=0 mise x antigravity-cli@1.6.7 -- agy")
+		);
+		assert_eq!(
+			block_command(&builtin("opencode", true), Some(&wsl), "wsl.exe").as_deref(),
+			Some("env MISE_AUTO_INSTALL=0 mise x opencode@2.7.0 -- opencode")
+		);
 
 		// A custom agent whose id collides with a built-in ignores the mise
 		// catalog.
@@ -614,7 +624,10 @@ mod mise_tests {
 		// shell-formatted mise x.
 		let native = Catalog::read(
 			Host::Native,
-			br#"{"claude-code":[{"version":"2.1.358","requested_version":"latest","installed":true}]}"#,
+			br#"{
+				"claude-code":[{"version":"2.1.358","requested_version":"latest","installed":true}],
+				"antigravity-cli":[{"version":"1.6.7","requested_version":"latest","installed":true}]
+			}"#,
 			b"[]",
 		)
 		.unwrap();
@@ -625,6 +638,14 @@ mod mise_tests {
 		assert_eq!(
 			block_command(&builtin("claude", false), Some(&native), "pwsh.exe").as_deref(),
 			Some("$env:MISE_AUTO_INSTALL='0'; mise x 'claude-code@2.1.358' '--' claude")
+		);
+		assert_eq!(
+			block_command(&builtin("agy", true), Some(&native), "pwsh.exe").as_deref(),
+			Some("tern acp agy")
+		);
+		assert_eq!(
+			block_command(&builtin("agy", false), Some(&native), "pwsh.exe").as_deref(),
+			Some("$env:MISE_AUTO_INSTALL='0'; mise x 'antigravity-cli@1.6.7' '--' agy")
 		);
 	}
 }

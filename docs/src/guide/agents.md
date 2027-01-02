@@ -27,7 +27,8 @@ On Windows Tern checks your user Path, including mise shims, and checks the Linu
 Tern leaves [automatic updates](https://mise.jdx.dev/dev-tools/#automatic-tool-updates) to mise. Its own tool update switch only covers tools Tern manages.
 If you previously installed omp with Tern, that copy is paused. **Stop managing** removes Tern’s copy, not mise’s.
 
-Settings › Agents shows mise’s CLI separately from the ACP adapter for agents such as Claude Code and Codex.
+Settings › Agents recognizes global mise requests for Tern’s built-in agents (Claude Code, Codex, GitHub Copilot, Antigravity, OpenCode, Pi and Mistral Vibe) and offers **Add to mise** for the ones in mise’s registry.
+For agents that use a separate ACP adapter (Claude Code, Codex and Pi), Settings shows mise’s CLI separately from the adapter.
 A mise agent in WSL opens in the distribution’s shell, not through a Windows adapter.
 
 How chats read is under Settings › Agents › Chat, and in the palette:

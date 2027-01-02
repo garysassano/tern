@@ -1014,7 +1014,8 @@ pub(super) fn sample_mise(app: &mut Tern) {
 	let catalog = mise::Catalog::read(mise::Host::Native, br#"{
 		"oh-my-pi": [{"version":"19.8.12","requested_version":"19.8.12","installed":true,"source":{"path":"~/.config/mise/config.toml"}}],
 		"claude-code": [{"version":"2.1.358","requested_version":"latest","installed":true}],
-		"codex": [{"version":"0.180.0","requested_version":"latest","installed":true}]
+		"codex": [{"version":"0.180.0","requested_version":"latest","installed":true}],
+		"antigravity-cli": [{"version":"1.6.7","requested_version":"latest","installed":true}]
 	}"#, b"[]").map(Arc::new);
 	apply(app, &OMP, Report { mise: true, catalog, ..Report::default() });
 }

@@ -2097,16 +2097,25 @@ mod tests {
 		prefs::open(&mut app, Some(prefs::Page::Agents));
 		app.render();
 
-		// Default `agent_command = "omp"` matches the omp choice, not Custom.
+		// Default `agent_command = "omp"` matches the omp choice, not Custom,
+		// and configured non-Claude/Codex built-ins like Antigravity appear too.
 		let model = app.prefs.model.borrow();
 		let list = choices(&model);
 		assert_eq!(chosen(&list, &model.settings.agent_command), Some("omp"));
+		assert_eq!(chosen(&list, "tern acp agy"), Some("Antigravity"));
 		drop(model);
 
-		// The separate ACP adapter row does not start with a stray middle dot.
+		// The separate ACP adapter row does not start with a stray middle dot,
+		// Antigravity shows its mise version, and uninstalled registry-backed
+		// built-ins offer Add to mise while non-registry Mistral Vibe does not.
 		let text = app.ui.text_content(kit.target(&app.ui));
 		assert!(text.contains("ACP adapteradapter installs on first use"), "{text}");
 		assert!(!text.contains("ACP adapter·"), "stray leading dot in ACP adapter hint: {text}");
+		assert!(text.contains("agy 1.6.7 · latest"), "{text}");
+		assert!(text.contains("Adds copilot to your global mise config"), "{text}");
+		assert!(text.contains("Adds opencode to your global mise config"), "{text}");
+		assert!(text.contains("Adds pi to your global mise config"), "{text}");
+		assert!(!text.contains("Adds mistral-vibe to your global mise config"), "{text}");
 		prefs::close(&mut app);
 	}
 }

@@ -320,7 +320,7 @@ const NAMES: &[(&str, &[&str])] = &[
 		"aqua:earendil-works/pi",
 		"github:earendil-works/pi",
 	]),
-	("vibe", &["mistral-vibe"]),
+	("vibe", &["mistral-vibe", "pypi:mistral-vibe", "pipx:mistral-vibe", "vibe"]),
 ];
 
 #[derive(Debug, PartialEq, Eq)]
@@ -481,10 +481,16 @@ impl Catalog {
 					Op::Install
 				},
 			),
-			None if id == "omp" => ("omp", "oh-my-pi", Op::Use),
-			None if id == "claude" => ("claude", "claude", Op::Use),
-			None if id == "codex" => ("codex", "codex", Op::Use),
-			None => return None,
+			None => match id {
+				"omp" => ("omp", "oh-my-pi", Op::Use),
+				"claude" => ("claude", "claude", Op::Use),
+				"codex" => ("codex", "codex", Op::Use),
+				"copilot" => ("copilot", "copilot", Op::Use),
+				"agy" => ("agy", "antigravity-cli", Op::Use),
+				"opencode" => ("opencode", "opencode", Op::Use),
+				"pi" => ("pi", "pi", Op::Use),
+				_ => return None,
+			},
 		};
 		Some(Request { host: self.host, id, name, op })
 	}
@@ -608,6 +614,89 @@ mod tests {
 		assert!(owns(&OMP, None, true, Some(&c)));
 		assert!(!owns(&OVNFS, None, false, Some(&c)));
 		assert!(!owns(&ABKIT, None, false, Some(&c)));
+	}
+
+	#[test]
+	fn all_builtin_agents_are_recognized_and_registry_ones_can_be_added() {
+		let configured = Catalog::read(
+			Host::Wsl,
+			br#"{
+				"antigravity-cli": [{"version":"1.6.7","requested_version":"latest","installed":true}],
+				"opencode": [{"version":"2.7.0","requested_version":"latest","installed":true}],
+				"pi": [{"version":"0.4.0","requested_version":"latest","installed":false}],
+				"pypi:mistral-vibe": [{"version":"3.2.10","requested_version":"latest","installed":true}]
+			}"#,
+			b"[]",
+		)
+		.unwrap();
+		assert_eq!(
+			configured.request("agy").map(|r| (r.name, r.op)),
+			Some(("antigravity-cli", Op::Upgrade))
+		);
+		assert_eq!(
+			configured.launch("agy", "wsl.exe").as_deref(),
+			Some("env MISE_AUTO_INSTALL=0 mise x antigravity-cli@1.6.7 -- agy")
+		);
+		assert_eq!(
+			configured.request("opencode").map(|r| (r.name, r.op)),
+			Some(("opencode", Op::Upgrade))
+		);
+		assert_eq!(
+			configured.launch("opencode", "wsl.exe").as_deref(),
+			Some("env MISE_AUTO_INSTALL=0 mise x opencode@2.7.0 -- opencode")
+		);
+		assert_eq!(configured.request("pi").map(|r| (r.name, r.op)), Some(("pi", Op::Install)));
+		assert_eq!(configured.launch("pi", "wsl.exe"), None);
+		assert_eq!(
+			configured.request("vibe").map(|r| (r.name, r.op)),
+			Some(("pypi:mistral-vibe", Op::Upgrade))
+		);
+		assert_eq!(
+			configured.launch("vibe", "wsl.exe").as_deref(),
+			Some("env MISE_AUTO_INSTALL=0 mise x pypi:mistral-vibe@3.2.10 -- vibe")
+		);
+
+		// Alternate backend specs and aliases match the same built-in agent ids.
+		let aliases = Catalog::read(
+			Host::Native,
+			br#"{
+				"aqua:google-antigravity/antigravity-cli": [{"version":"1.6.7","requested_version":"latest","installed":true}],
+				"pipx:mistral-vibe": [{"version":"3.2.10","requested_version":"latest","installed":true}]
+			}"#,
+			b"[]",
+		)
+		.unwrap();
+		assert_eq!(
+			aliases.request("agy").map(|r| (r.name, r.op)),
+			Some(("aqua:google-antigravity/antigravity-cli", Op::Upgrade))
+		);
+		assert_eq!(
+			aliases.request("vibe").map(|r| (r.name, r.op)),
+			Some(("pipx:mistral-vibe", Op::Upgrade))
+		);
+
+		// With mise active for other tools, every built-in in mise's registry
+		// offers Add to mise; non-registry tools do not.
+		let empty =
+			Catalog::read(Host::Native, br#"{"node":[{"version":"24","installed":true}]}"#, b"[]")
+				.unwrap();
+		for (id, expected) in [
+			("omp", "oh-my-pi"),
+			("claude", "claude"),
+			("codex", "codex"),
+			("copilot", "copilot"),
+			("agy", "antigravity-cli"),
+			("opencode", "opencode"),
+			("pi", "pi"),
+		] {
+			let req = empty
+				.request(id)
+				.unwrap_or_else(|| panic!("expected Add for {id}"));
+			assert_eq!((req.id, req.name, req.op), (id, expected, Op::Use));
+		}
+		assert_eq!(empty.request("vibe"), None);
+		assert_eq!(empty.request("ovnfs"), None);
+		assert_eq!(empty.request("unknown"), None);
 	}
 
 	#[test]
