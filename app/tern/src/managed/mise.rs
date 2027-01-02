@@ -287,40 +287,83 @@ struct Source {
 	path: Option<String>,
 }
 
-/// Only known CLI names go into a command, never fields from a config file.
-const NAMES: &[(&str, &[&str])] = &[
-	("omp", &["oh-my-pi", "github:can1357/oh-my-pi", "npm:@oh-my-pi/pi-coding-agent"]),
-	("ovnfs", &["ovnfs"]),
-	("claude", &[
-		"claude",
-		"claude-code",
-		"npm:@anthropic-ai/claude-code",
-		"aqua:anthropics/claude-code",
-		"http:claude",
-	]),
-	("codex", &["codex", "npm:@openai/codex", "aqua:openai/codex"]),
-	("copilot", &[
-		"copilot",
-		"copilot-cli",
-		"github:github/copilot-cli",
-		"aqua:github/copilot-cli",
-		"npm:@github/copilot",
-	]),
-	("agy", &["antigravity-cli", "aqua:google-antigravity/antigravity-cli", "agy"]),
-	("opencode", &[
-		"opencode",
-		"npm:opencode-ai",
-		"github:anomalyco/opencode",
-		"npm:@opencode/cli",
-		"aqua:anomalyco/opencode",
-	]),
-	("pi", &[
-		"pi",
-		"npm:@earendil-works/pi-coding-agent",
-		"aqua:earendil-works/pi",
-		"github:earendil-works/pi",
-	]),
-	("vibe", &["mistral-vibe", "pypi:mistral-vibe", "pipx:mistral-vibe", "vibe"]),
+/// Known `mise` tool names for one Tern CLI: only allowlisted names go into a
+/// `mise` command, never arbitrary fields from a config file.
+struct ToolSpec {
+	/// The CLI or built-in agent id (`omp`, `claude`, `agy`, …).
+	id:    &'static str,
+	/// Global `mise` tool or backend names recognized for this CLI.
+	names: &'static [&'static str],
+	/// Official `mise` registry short name for **Add to mise**
+	/// (`mise use --global`), or `None` when not in `mise`'s registry.
+	add:   Option<&'static str>,
+}
+
+const SPECS: &[ToolSpec] = &[
+	ToolSpec {
+		id:    "omp",
+		names: &["oh-my-pi", "github:can1357/oh-my-pi", "npm:@oh-my-pi/pi-coding-agent"],
+		add:   Some("oh-my-pi"),
+	},
+	ToolSpec { id: "ovnfs", names: &["ovnfs"], add: None },
+	ToolSpec {
+		id:    "claude",
+		names: &[
+			"claude",
+			"claude-code",
+			"npm:@anthropic-ai/claude-code",
+			"aqua:anthropics/claude-code",
+			"http:claude",
+		],
+		add:   Some("claude"),
+	},
+	ToolSpec {
+		id:    "codex",
+		names: &["codex", "npm:@openai/codex", "aqua:openai/codex"],
+		add:   Some("codex"),
+	},
+	ToolSpec {
+		id:    "copilot",
+		names: &[
+			"copilot",
+			"copilot-cli",
+			"github:github/copilot-cli",
+			"aqua:github/copilot-cli",
+			"npm:@github/copilot",
+		],
+		add:   Some("copilot"),
+	},
+	ToolSpec {
+		id:    "agy",
+		names: &["antigravity-cli", "aqua:google-antigravity/antigravity-cli", "agy"],
+		add:   Some("antigravity-cli"),
+	},
+	ToolSpec {
+		id:    "opencode",
+		names: &[
+			"opencode",
+			"npm:opencode-ai",
+			"github:anomalyco/opencode",
+			"npm:@opencode/cli",
+			"aqua:anomalyco/opencode",
+		],
+		add:   Some("opencode"),
+	},
+	ToolSpec {
+		id:    "pi",
+		names: &[
+			"pi",
+			"npm:@earendil-works/pi-coding-agent",
+			"aqua:earendil-works/pi",
+			"github:earendil-works/pi",
+		],
+		add:   Some("pi"),
+	},
+	ToolSpec {
+		id:    "vibe",
+		names: &["mistral-vibe", "pypi:mistral-vibe", "pipx:mistral-vibe", "vibe"],
+		add:   None,
+	},
 ];
 
 #[derive(Debug, PartialEq, Eq)]
@@ -348,11 +391,12 @@ impl Catalog {
 		// `mise config ls --json` orders files highest-precedence first
 		// (`config.local.toml` ahead of `config.toml`).
 		for file in &files {
-			for &(id, names) in NAMES {
-				if catalog.version(id).is_some() {
+			for spec in SPECS {
+				if catalog.version(spec.id).is_some() {
 					continue;
 				}
-				if let Some(&name) = names
+				if let Some(&name) = spec
+					.names
 					.iter()
 					.find(|name| file.tools.iter().any(|n| n == **name))
 				{
@@ -362,7 +406,7 @@ impl Catalog {
 						installed:         false,
 						source:            Some(Source { path: Some(file.path.clone()) }),
 					};
-					catalog.tools.push((id, name, version));
+					catalog.tools.push((spec.id, name, version));
 				}
 			}
 		}
@@ -376,16 +420,16 @@ impl Catalog {
 		let mut records: std::collections::BTreeMap<String, Vec<Version>> =
 			serde_json::from_slice(out).ok()?;
 		let configured = !records.is_empty();
-		let tools = NAMES
+		let tools = SPECS
 			.iter()
-			.filter_map(|&(id, names)| {
-				names.iter().find_map(|&name| {
+			.filter_map(|spec| {
+				spec.names.iter().find_map(|&name| {
 					let mut versions = records.remove(name)?;
 					if versions.is_empty() {
 						return None;
 					}
 					let pick = versions.iter().position(|v| v.installed).unwrap_or(0);
-					Some((id, name, versions.swap_remove(pick)))
+					Some((spec.id, name, versions.swap_remove(pick)))
 				})
 			})
 			.collect();
@@ -481,15 +525,9 @@ impl Catalog {
 					Op::Install
 				},
 			),
-			None => match id {
-				"omp" => ("omp", "oh-my-pi", Op::Use),
-				"claude" => ("claude", "claude", Op::Use),
-				"codex" => ("codex", "codex", Op::Use),
-				"copilot" => ("copilot", "copilot", Op::Use),
-				"agy" => ("agy", "antigravity-cli", Op::Use),
-				"opencode" => ("opencode", "opencode", Op::Use),
-				"pi" => ("pi", "pi", Op::Use),
-				_ => return None,
+			None => {
+				let spec = SPECS.iter().find(|spec| spec.id == id)?;
+				(spec.id, spec.add?, Op::Use)
 			},
 		};
 		Some(Request { host: self.host, id, name, op })
@@ -697,6 +735,45 @@ mod tests {
 		assert_eq!(empty.request("vibe"), None);
 		assert_eq!(empty.request("ovnfs"), None);
 		assert_eq!(empty.request("unknown"), None);
+	}
+
+	#[test]
+	fn every_builtin_agent_and_managed_command_round_trips_through_mise() {
+		let empty =
+			Catalog::read(Host::Native, br#"{"node":[{"version":"24","installed":true}]}"#, b"[]")
+				.unwrap();
+		let expected_ids = crate::managed::TOOLS
+			.iter()
+			.filter(|tool| tool.command().is_some())
+			.map(|tool| tool.name)
+			.chain(stencil_acp::catalog::BUILTINS.iter().map(|b| b.id));
+		for id in expected_ids {
+			let spec = SPECS
+				.iter()
+				.find(|spec| spec.id == id)
+				.unwrap_or_else(|| panic!("missing mise::SPECS entry for built-in CLI `{id}`"));
+			let primary = spec.names[0];
+			let listed = format!(
+				r#"{{"{primary}":[{{"version":"1.2.3","requested_version":"latest","installed":true}}]}}"#
+			);
+			let catalog = Catalog::read(Host::Native, listed.as_bytes(), b"[]").unwrap();
+			assert!(catalog.installed(id), "Catalog::read did not recognize `{primary}` for `{id}`");
+			assert_eq!(catalog.request(id).map(|r| (r.name, r.op)), Some((primary, Op::Upgrade)));
+			assert_eq!(
+				catalog.launch(id, "/bin/zsh").as_deref(),
+				Some(format!("env MISE_AUTO_INSTALL=0 mise x {primary}@1.2.3 -- {id}").as_str())
+			);
+			// Every Add target must also round-trip back through `Catalog::read`,
+			// matching `Request::run`'s post-install verification.
+			if let Some(add) = spec.add {
+				assert_eq!(empty.request(id).map(|r| (r.name, r.op)), Some((add, Op::Use)));
+				let added = format!(
+					r#"{{"{add}":[{{"version":"1.2.3","requested_version":"latest","installed":true}}]}}"#
+				);
+				let after = Catalog::read(Host::Native, added.as_bytes(), b"[]").unwrap();
+				assert!(after.installed(id), "Add target `{add}` is not recognized for `{id}`");
+			}
+		}
 	}
 
 	#[test]
